@@ -897,7 +897,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
       if (body.registration_access_token !== undefined) throw new Error("Bootstrap unexpectedly issued a registration access token");
       bootstrapped = true;
     },
-    async createUser() {
+    async createUser({ commonName } = {}) {
       const username = name + "-user-" + randomUUID().slice(0, 8);
       const password = "S7j1!" + randomUUID();
       // The default embedded identity repository preserves mail on user records.
@@ -917,7 +917,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
         headers: userHeaders,
         data: {
           username, userpassword: password, mail: [marker],
-          sn: "Realm", givenName: "Realm", cn: username,
+          sn: "Realm", givenName: "Realm", cn: commonName ?? username,
         },
       });
       requireStatus(response, 201, "Create realm resource owner");
@@ -1346,6 +1346,54 @@ export async function withIntrospectionClient({
     if (failures.length) {
       throw new Error("OAuth2 fixture cleanup failed:\n" + failures.join("\n"), { cause: primaryError });
     }
+  }
+}
+
+export async function withConsentClient({
+  ignoreHTTPSErrors, commonName, device = false, authenticateOwner = true,
+}, run) {
+  await withRealmProvider({
+    ignoreHTTPSErrors,
+    // Both embedded OpenDJ and LDAPv3ForOpenDS allow this unused fixture user attribute.
+    providerConfig: { coreOAuth2Config: { savedConsentAttribute: "postalAddress" } },
+  }, async (realm) => {
+    await realm.bootstrapAgentService();
+    const owner = authenticateOwner ? await realm.createUser({ commonName }) : undefined;
+    const session = owner ? await realm.createSession(owner) : undefined;
+
+    await withIntrospectionClient({
+      ignoreHTTPSErrors,
+      realm,
+      resourceOwner: owner,
+      prefix: "s7f",
+      additionalGrantTypes: device
+        ? ["authorization_code", "urn:ietf:params:oauth:grant-type:device_code"]
+        : ["authorization_code"],
+      clientData: {
+        [CLIENT_ATTR + "redirectionURIs"]: ["[0]=" + REDIRECT_URI],
+        [CLIENT_ATTR + "responseTypes"]: ["[0]=code"],
+        isConsentImplied: false,
+      },
+    }, async (client) => run({ realm, client, session }));
+  });
+}
+
+export function readOAuthPageModel(html) {
+  const literal = /^\s*pageData\s*=\s*(\{[\s\S]*?^\s*\})(?:;|(?=\s*<\/script>))/m.exec(html)?.[1];
+  if (!literal) throw new Error("OAuth page is missing pageData");
+
+  // Normalize object keys and FreeMarker JavaScript string escapes for JSON parsing.
+  const json = literal.replace(/"(?:\\.|[^"\\])*"|(\w+)(\s*:)/g, (token, key, colon) => {
+    if (key) return JSON.stringify(key) + colon;
+    return token.replace(/\\(\\|['>]|x[\da-f]{2})/gi, (escape, value) => {
+      if (value === "\\") return escape;
+      return value.startsWith("x") ? "\\u00" + value.slice(1) : value;
+    });
+  });
+  try {
+    return JSON.parse(json);
+  } catch {
+    throw new Error("OAuth page contains invalid pageData");
   }
 }
 

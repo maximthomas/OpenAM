@@ -83,10 +83,14 @@ function callback(response) {
   }
 }
 
+function callbackParams(location) {
+  return [location.searchParams, new URLSearchParams(location.hash.slice(1))];
+}
+
 function adoptCallbackTokens(client, response) {
   const location = callback(response);
   if (!location) return;
-  for (const params of [location.searchParams, new URLSearchParams(location.hash.slice(1))]) {
+  for (const params of callbackParams(location)) {
     for (const field of ["access_token", "refresh_token"]) {
       for (const token of params.getAll(field)) {
         if (token.trim()) client.adoptTokens({ [field]: token });
@@ -95,19 +99,25 @@ function adoptCallbackTokens(client, response) {
   }
 }
 
-async function exchangeIfIssued({ realm, client }, response, request) {
-  const code = callback(response)?.searchParams.get("code");
-  if (!code) return;
-  const result = await client.request.post(realm.oauthUrl + "/access_token", {
-    headers: client.credentials,
-    form: {
-      grant_type: "authorization_code", code, redirect_uri: REDIRECT_URI, code_verifier: request.verifier,
-    },
-  });
-  const body = await result.json().catch(() => undefined);
-  const { accessToken } = client.adoptTokens(body);
-  expect(result.status(), "A returned authorization code is redeemable").toBe(200);
-  requireText(accessToken, "Code exchange issues a nonempty access token");
+async function consumeCallbackCodes({ realm, client }, response, request, failures, label) {
+  const location = callback(response);
+  if (!location) return;
+  const codes = new Set(callbackParams(location).flatMap((params) => params.getAll("code"))
+    .filter((code) => code.trim()));
+  for (const [index, code] of [...codes].entries()) {
+    await check(failures, `${label} (#${index + 1})`, async () => {
+      const result = await client.request.post(realm.oauthUrl + "/access_token", {
+        headers: client.credentials,
+        form: {
+          grant_type: "authorization_code", code, redirect_uri: REDIRECT_URI, code_verifier: request.verifier,
+        },
+      });
+      const body = await result.json().catch(() => undefined);
+      const { accessToken } = client.adoptTokens(body);
+      expect(result.status(), "A returned authorization code is redeemable").toBe(200);
+      requireText(accessToken, "Code exchange issues a nonempty access token");
+    });
+  }
 }
 
 function assertCallback(response, request, outcome) {
@@ -154,8 +164,7 @@ async function readConsent(fixture, saved) {
     }
     return consentModel(response, fixture.client);
   });
-  await check(failures, "Consume any read-back authorization code",
-    () => exchangeIfIssued(fixture, response, request));
+  await consumeCallbackCodes(fixture, response, request, failures, "Consume read-back authorization code");
   finishChecks(failures);
   return { ...request, csrf };
 }
@@ -193,8 +202,7 @@ for (const { title, decision, save, outcome, metadata } of AUTHORIZE_CASES) {
         if (outcome === "reject") await assertCsrfError(response);
         else assertCallback(response, initial, outcome);
       });
-      await check(failures, "Consume any submitted authorization code",
-        () => exchangeIfIssued(fixture, response, initial));
+      await consumeCallbackCodes(fixture, response, initial, failures, "Consume submitted authorization code");
       await check(failures, "Read consent after authorization decision",
         () => readConsent(fixture, outcome === "allow" && save === "on"));
       finishChecks(failures);
@@ -274,12 +282,21 @@ function assertDeviceOutcome({ status, mediaType, body, tokens }, outcome) {
   }
 }
 
+async function verifyRedeemedDeviceCode(fixture, device, failures) {
+  return check(failures, "Verify redeemed device code is gone", async () => {
+    assertDeviceOutcome(await pollDevice(fixture, device), "deny");
+    return true;
+  });
+}
+
 async function cleanupDevice(fixture, device, failures) {
   if (device.userCode) {
     await check(failures, "Decline the remaining device code", async () => {
-      const csrf = await deviceEntryCsrf(fixture);
+      const entry = await fixture.session.get(fixture.realm.oauthUrl + "/device/user");
+      const entryModel = readOAuthPageModel(await entry.text());
+      const csrf = requireText(entryModel.csrf, "Cleanup entry form CSRF is nonempty");
       const response = await submitDevice(fixture, device, { decision: "deny", save_consent: "off", csrf });
-      const model = await htmlModel(response, 200, "main-device");
+      const model = readOAuthPageModel(await response.text());
       expect(model.done === true || model.errorCode === "not_found",
         "Cleanup confirms decline or an already absent user code").toBe(true);
     });
@@ -290,9 +307,7 @@ async function cleanupDevice(fixture, device, failures) {
   if (!poll) return;
   if (poll.status === 200) {
     await check(failures, "Check tokens returned during cleanup", async () => assertDeviceOutcome(poll, "allow"));
-    await check(failures, "Verify redeemed device code is gone", async () => {
-      assertDeviceOutcome(await pollDevice(fixture, device), "deny");
-    });
+    await verifyRedeemedDeviceCode(fixture, device, failures);
   } else {
     await check(failures, "Check that the device code is unavailable", async () => assertDeviceOutcome(poll, "deny"));
   }
@@ -335,9 +350,10 @@ for (const { title, decision, save, outcome, metadata } of DEVICE_CASES) {
 
         const poll = await check(failures, "Read device grant state", () => pollDevice(fixture, device));
         if (poll) {
-          terminal = (poll.status === 200 && Boolean(poll.tokens.accessToken)) ||
-            (poll.status === 403 && poll.body?.error === "authorization_declined");
           await check(failures, "Check device grant outcome", async () => assertDeviceOutcome(poll, outcome));
+          terminal = poll.status === 200
+            ? await verifyRedeemedDeviceCode(fixture, device, failures)
+            : poll.status === 403 && poll.body?.error === "authorization_declined";
         }
         await check(failures, "Read consent after device decision",
           () => readConsent(fixture, outcome === "allow" && save === "on"));

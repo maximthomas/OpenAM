@@ -86,8 +86,9 @@ function sortedQuery(params) {
 function expectLoginRedirect(response, realm, params, label) {
   expect(response.status(), label + " returns the direct login redirect").toBe(301);
   const location = parsedUrl(response.headers().location, label + " Location");
-  expect(location.origin + location.pathname === OPENAM_BASE + "/UI/Login", label + " targets /UI/Login")
-    .toBe(true);
+  const expectedLogin = new URL(OPENAM_BASE + "/UI/Login");
+  expect(location.origin === expectedLogin.origin && location.pathname === expectedLogin.pathname,
+    label + " targets /UI/Login").toBe(true);
   const realms = location.searchParams.getAll("realm");
   expect(realms.length === 1 && realms[0] === "/" + realm.name, label + " preserves the realm").toBe(true);
   const targets = location.searchParams.getAll("goto");

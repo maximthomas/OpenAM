@@ -131,10 +131,9 @@ async function expectAutomaticPost(response, browser, ignoreHTTPSErrors, form, a
   try {
     const renderUrl = new URL(authorizeUrl).href;
     const html = await response.text();
-    const responseHeaders = response.headers();
-    const headers = { "content-type": responseHeaders["content-type"] };
-    const policy = responseHeaders["content-security-policy"];
-    if (policy !== undefined) headers["content-security-policy"] = policy;
+    const browserHeaders = ["content-type", "content-security-policy", "content-disposition"];
+    const headers = Object.fromEntries(
+      Object.entries(response.headers()).filter(([name]) => browserHeaders.includes(name)));
     // Replay Restlet's self-contained page and intercept its callback locally.
     await context.route("**/*", (route) => {
       const request = route.request();

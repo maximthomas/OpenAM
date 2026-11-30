@@ -1460,11 +1460,11 @@ export async function withAuthorizeClient({
   async function inspectRecord(label, url, headers, owns, lookup) {
     const observed = await attempt(label + " ownership read", async () => {
       const response = await read(url, headers);
-      if (response.status() === 200) {
-        return { status: 200, record: await response.json().catch(() => undefined) };
-      }
-      requireStatus(response, 404, label + " ownership read");
-      return { status: 404 };
+      if (response.status() === 404) return { status: 404 };
+      requireStatus(response, 200, label + " ownership read");
+      const record = await response.json();
+      check(isJsonObject(record), "Expected a JSON object");
+      return { status: 200, record };
     });
     const matches = await attempt(label + " collection read", lookup);
     if ((observed?.status === 200 && !owns(observed.record))

@@ -17,8 +17,10 @@
 import { test, expect } from "@playwright/test";
 import { OPENAM_BASE } from "../common/openam-commons.mjs";
 import {
-  REDIRECT_URI, pageDataValue, withAuthorizeClient,
+  REDIRECT_URI, pageDataValue, withAuthorizeClient, withRealmProvider,
 } from "../common/oauth2-fixtures.mjs";
+
+test.use({ trace: "off", screenshot: "off" });
 
 function expectNoCache(response) {
   expect(response.headers()["cache-control"]).toBe("no-store");
@@ -49,12 +51,14 @@ function expectCode(parameters, fixture, fragment = false) {
   const keys = ["client_id", "code", "iss", "scope", "state"];
   if (fragment) keys.push("session_state");
   expect([...parameters.keys()].sort()).toEqual(keys.sort());
-  expect(Boolean(parameters.get("code")?.trim())).toBe(true);
+  const code = parameters.get("code");
+  expect(Boolean(code?.trim())).toBe(true);
   expect(parameters.get("state")).toBe(fixture.state);
   expect(parameters.get("scope")?.split(" ").sort()).toEqual(["openid", "profile"]);
-  expect(parameters.get("iss")).toBe(`${OPENAM_BASE}/oauth2`);
+  expect(parameters.get("iss")).toBe(fixture.issuer);
   expect(parameters.get("client_id")).toBe(fixture.id);
   if (fragment) expect(parameters.get("session_state")).toBe(fixture.nonce);
+  return code;
 }
 
 function expectError(response, fixture, error, description) {
@@ -131,6 +135,7 @@ async function expectAutomaticPost(response, browser, ignoreHTTPSErrors, form, a
     const headers = { "content-type": responseHeaders["content-type"] };
     const policy = responseHeaders["content-security-policy"];
     if (policy !== undefined) headers["content-security-policy"] = policy;
+    // Replay Restlet's self-contained page and intercept its callback locally.
     await context.route("**/*", (route) => {
       const request = route.request();
       if (request.method() === "GET" && request.url() === renderUrl) {
@@ -190,30 +195,33 @@ test("prompt=none without saved consent returns consent_required",
 
 test("prompt=consent reopens consent after the same grant was saved",
   async ({ ignoreHTTPSErrors, browser }) => {
-    await withAuthorizeClient({
-      ignoreHTTPSErrors, browser, consentImplied: false,
-    }, async (fixture) => {
-      expectError(await fixture.get({ prompt: "none" }, true), fixture,
-        "consent_required", "The request requires consent.");
-      const csrf = await expectConsent(await fixture.get({}, true), fixture);
-      expectCode(expectCallback(await fixture.approve({}, csrf)), fixture);
+    await withRealmProvider({
+      ignoreHTTPSErrors,
+      // The default OpenDJ identity store allows writes to postalAddress.
+      providerConfig: { coreOAuth2Config: { savedConsentAttribute: "postalAddress" } },
+    }, async (realm) => {
+      await realm.bootstrapAgentService();
+      await withAuthorizeClient({
+        ignoreHTTPSErrors, browser, realm, consentImplied: false,
+      }, async (fixture) => {
+        expectError(await fixture.get({ prompt: "none" }, true), fixture,
+          "consent_required", "The request requires consent.");
+        const csrf = await expectConsent(await fixture.get({}, true), fixture);
+        const approved = expectCode(expectCallback(await fixture.approve({}, csrf)), fixture);
 
-      const attribute = fixture.provider.coreOAuth2Config.savedConsentAttribute;
-      expect(Boolean(attribute)).toBe(true);
-      const owner = await fixture.readOwner(attribute);
-      const saved = [owner[attribute]].flat()
-        .filter((value) => typeof value === "string");
-      expect(saved.some((value) => {
-        const [client, ...scopes] = value.trim().split(/\s+/);
-        return client === fixture.id
-          && scopes.sort().join(" ") === "openid profile";
-      })).toBe(true);
+        const attribute = fixture.provider.coreOAuth2Config.savedConsentAttribute;
+        expect(Boolean(attribute)).toBe(true);
+        const owner = await fixture.readOwner(attribute);
+        expect([owner[attribute]].flat().some((value) => {
+          if (typeof value !== "string") return false;
+          const [client, ...scopes] = value.trim().split(/\s+/);
+          return client === fixture.id && scopes.sort().join(" ") === "openid profile";
+        })).toBe(true);
 
-      // The same user, client, and scopes work without another consent page.
-      expectCode(expectCallback(await fixture.get({}, true)), fixture);
-      await expectConsent(
-        await fixture.get({ prompt: "consent" }, true),
-        fixture, { prompt: "consent" });
+        const replayCode = expectCode(expectCallback(await fixture.get({}, true)), fixture);
+        expect(replayCode !== approved, "Authorization reuses the saved grant and issues a fresh code").toBe(true);
+        await expectConsent(await fixture.get({ prompt: "consent" }, true), fixture, { prompt: "consent" });
+      });
     });
   });
 
@@ -268,6 +276,7 @@ async function expectConsent(response, fixture, parameters = {}) {
   expect(response.headers().location).toBeUndefined();
   expectNoCache(response);
   const html = await response.text();
+  expect(html.includes("isSaveConsentEnabled: true"), "Consent page enables saving").toBe(true);
   expect(pageDataValue(html, "clientId")).toBe(fixture.id);
   expect(pageDataValue(html, "responseType")).toBe("code");
   expect(pageDataValue(html, "redirectUri")).toBe(REDIRECT_URI);

@@ -27,8 +27,8 @@ export async function getAdminToken(request) {
     return getAuthToken(request, ADMIN_USER, ADMIN_PASS)
 }
 
-export async function getAuthToken(request, username, password) {
-  const resp = await request.post(`${OPENAM_BASE}/json/authenticate`, {
+export async function getAuthToken(request, username, password, url = `${OPENAM_BASE}/json/authenticate`) {
+  const resp = await request.post(url, {
     headers: {
       "Content-Type": "application/json",
       "X-OpenAM-Username": username,

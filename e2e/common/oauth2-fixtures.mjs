@@ -56,10 +56,8 @@ export const RS_CLIENT_SECRET = "rs-secret-0123456789-0123456789-0123456789";
 /** Scopes the specs need the provider to issue. */
 const REQUIRED_SCOPES = ["openid", "profile", "uma_protection", "uma_authorization"];
 
-/**
- * Default consent storage for test deployments. The OpenDJ identity store allows writes to postalAddress.
- */
-const SAVED_CONSENT_ATTRIBUTE = "postalAddress";
+/** Keep the root test provider's save-consent control enabled. */
+const SAVED_CONSENT_ATTRIBUTE = "description";
 
 const CONFIG_VERSION = { "Accept-API-Version": "protocol=1.0,resource=1.0" };
 const AGENT_VERSION = { "Accept-API-Version": "protocol=2.0,resource=1.0" };
@@ -594,6 +592,13 @@ function isJsonObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isCompleteCollection(page) {
+  const rows = page?.result;
+  return Array.isArray(rows) && !page.pagedResultsCookie && !(page.remainingPagedResults > 0)
+    && !(page.totalPagedResults > rows.length)
+    && (page.resultCount === undefined || page.resultCount === rows.length);
+}
+
 export function isInactiveIntrospection(body) {
   return isJsonObject(body) && body.active === false && Object.keys(body).length === 1;
 }
@@ -687,9 +692,8 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     const page = await fixtureJson(response, operation);
     if (!Array.isArray(page?.result)) throw new Error("Invalid " + record.label + " collection");
     const rows = page.result;
-    const complete = !page.pagedResultsCookie && !(page.remainingPagedResults > 0) &&
-      !(page.totalPagedResults > rows.length) && (page.resultCount === undefined || page.resultCount === rows.length) &&
-      rows.every((row) => isJsonObject(row) && nonemptyString(row._id));
+    const complete = isCompleteCollection(page)
+      && rows.every((row) => isJsonObject(row) && nonemptyString(row._id));
     if (!complete) failures.push("Invalid " + record.label + " collection");
     return { rows, complete };
   }
@@ -1346,7 +1350,7 @@ export async function withIntrospectionClient({
 }
 
 export async function withAuthorizeClient({
-  ignoreHTTPSErrors, browser, consentImplied = true,
+  ignoreHTTPSErrors, browser, consentImplied = true, realm,
 }, run) {
   const id = "s7pr02-" + randomUUID();
   const ownerName = id + "-owner";
@@ -1359,7 +1363,10 @@ export async function withAuthorizeClient({
   const confirmed = new Set();
   const documents = new WeakMap();
   const failures = [];
-  const clientUrl = OAUTH2_CLIENTS + "/" + id;
+  const clientsUrl = realm ? realm.configUrl + "/realm-config/agents/OAuth2Client" : OAUTH2_CLIENTS;
+  const clientUrl = clientsUrl + "/" + id;
+  const realmPath = realm ? "/" + realm.name : "/";
+  const providerUrl = realm?.providerUrl ?? `${OPENAM_BASE}/json/realms/${REALM}/realm-config/services/oauth-oidc`;
   const usersUrl = OPENAM_BASE + "/json/realms/root/users";
   const ownerUrl = usersUrl + "/" + ownerName;
   const tokensUrl = OPENAM_BASE + "/frrest/oauth2/token";
@@ -1398,7 +1405,7 @@ export async function withAuthorizeClient({
       && (record._id === undefined || record._id === code)
       && [
         ["id", code], ["clientID", id], ["userName", ownerName],
-        ["realm", "/"], ["tokenName", "access_code"],
+        ["realm", realmPath], ["tokenName", "access_code"],
       ].every(([key, value]) =>
         Array.isArray(record[key])
         && record[key].length === 1
@@ -1431,12 +1438,12 @@ export async function withAuthorizeClient({
     const response = await admin.get(url, { headers, params });
     requireStatus(response, 200, "Read fixture collection");
     const body = await response.json();
-    check(Array.isArray(body.result), "Fixture collection must contain result");
+    check(isCompleteCollection(body), "Fixture collection must be complete");
     return body.result;
   }
 
   async function clients() {
-    const rows = await collection(OAUTH2_CLIENTS, agentHeaders(), {
+    const rows = await collection(clientsUrl, agentHeaders(), {
       _queryFilter: "true",
     });
     return rows.filter((row) =>
@@ -1518,7 +1525,6 @@ export async function withAuthorizeClient({
         return false;
       }
     }
-    return false;
   }
 
   async function eraseCode(code) {
@@ -1548,7 +1554,6 @@ export async function withAuthorizeClient({
         "Authorization-code deletion could not be verified");
       // The matching record above is fresh evidence for the one permitted retry.
     }
-    return false;
   }
 
   async function validate(token) {
@@ -1568,12 +1573,12 @@ export async function withAuthorizeClient({
     return body;
   }
 
-  async function logout(token, uid) {
-    if (!token) return;
+  async function logout(token, uid, expectedRealm) {
+    if (!token) return true;
     for (let index = 0; index < 2; index++) {
       const session = await validate(token);
-      if (!session.valid) return;
-      check(session.uid === uid && session.realm === "/", "Session ownership mismatch");
+      if (!session.valid) return true;
+      check(session.uid === uid && session.realm === expectedRealm, "Session ownership mismatch");
       let response;
       try {
         response = await anonymous.post(
@@ -1590,7 +1595,7 @@ export async function withAuthorizeClient({
       if (!(await validate(token)).valid) {
         check(!response || response.ok() || isTransientFailure(response),
           "Session logout was rejected");
-        return;
+        return true;
       }
       check(index === 0 && isTransientFailure(response),
         "Session logout could not be verified");
@@ -1598,8 +1603,7 @@ export async function withAuthorizeClient({
   }
 
   function session() {
-    ownerSession ??= createOwnerSession();
-    return ownerSession;
+    return ownerSession ??= createOwnerSession();
   }
 
   async function createOwnerSession() {
@@ -1616,8 +1620,12 @@ export async function withAuthorizeClient({
     requireStatus(record, 200, "Read authorize resource owner");
     check(ownsUser(await record.json()), "Resource owner marker mismatch");
     confirmed.add(ownerUrl);
-    ownerToken = await getAuthToken(context(), ownerName, secret);
+    ownerToken = await getAuthToken(context(), ownerName, secret, realm && `${realm.configUrl}/authenticate`);
     check(nonemptyString(ownerToken), "Resource-owner session is missing");
+    const identity = await validate(ownerToken);
+    const ownsSession = identity.uid === ownerName && identity.realm === realmPath;
+    if (identity.valid && !ownsSession) ownerToken = undefined;
+    check(identity.valid && ownsSession, "Resource-owner session has an unexpected identity or realm");
     return context({
       storageState: {
         cookies: [{
@@ -1700,18 +1708,19 @@ export async function withAuthorizeClient({
   }
 
   try {
-    adminToken = await runClientSetup(admin, "Authenticate administrator",
+    adminToken = realm?.getAdminToken() ?? await runClientSetup(admin, "Authenticate administrator",
       (request) => getAdminToken(request));
     check(nonemptyString(adminToken), "Administrator session is missing");
-    await runClientSetup(admin, "Ensure authorize provider",
-      (request) => ensureProviderConfig(adminToken, request));
-    const config = await admin.get(
-      OPENAM_BASE + "/json/realms/root/realm-config/services/oauth-oidc",
-      { headers: adminHeaders(adminToken, CONFIG_VERSION) });
+    if (!realm) {
+      await runClientSetup(admin, "Ensure authorize provider",
+        (request) => ensureProviderConfig(adminToken, request));
+    }
+    const config = await admin.get(providerUrl, { headers: adminHeaders(adminToken, CONFIG_VERSION) });
     requireStatus(config, 200, "Read authorize provider");
     provider = await config.json();
 
     clientAttempted = true;
+    realm?.trackClient(id);
     await runClientSetup(admin, "Write authorize client",
       (request) => ensureClient(adminToken, request, id, {
         userpassword: secret,
@@ -1725,7 +1734,7 @@ export async function withAuthorizeClient({
         [CLIENT_ATTR + "tokenEndPointAuthMethod"]: "client_secret_basic",
         isConsentImplied: consentImplied,
         sunIdentityServerDeviceStatus: "Active",
-      }));
+      }, clientsUrl));
     const written = await read(clientUrl, agentHeaders());
     requireStatus(written, 200, "Read authorize client");
     check(ownsClient(await written.json()), "Authorize client marker mismatch");
@@ -1733,15 +1742,18 @@ export async function withAuthorizeClient({
 
     const { challenge } = await pkce();
     function url(parameters = {}) {
-      return OPENAM_BASE + "/oauth2/authorize?" + new URLSearchParams({
+      const params = new URLSearchParams({
         response_type: "code", client_id: id, redirect_uri: REDIRECT_URI,
         scope: "openid profile", state, nonce,
         code_challenge: challenge, code_challenge_method: "S256",
         ...parameters,
       });
+      return realm ? realm.endpoint("query", "/authorize", params)
+        : `${OPENAM_BASE}/oauth2/authorize?${params}`;
     }
     await run({
       id, ownerName, state, nonce, provider, url, session,
+      issuer: realm?.oauthUrl ?? `${OPENAM_BASE}/oauth2`,
       forms: (response) => documents.get(response) ?? [],
       get: async (parameters = {}, authenticated = false) => {
         const request = authenticated ? await session() : anonymous;
@@ -1783,7 +1795,7 @@ export async function withAuthorizeClient({
         const empty = await attempt("Verify authorization-code collection empty",
           async () => {
             const rows = await collection(tokensUrl, tokenHeaders(), {
-              _queryId: `userName=${ownerName},clientID=${id},realm=/`,
+              _queryId: `userName=${ownerName},clientID=${id},realm=${realmPath}`,
             });
             check(rows.length === 0, "Authorization-code collection is not empty");
             return true;
@@ -1791,22 +1803,17 @@ export async function withAuthorizeClient({
         tokensCleared = empty === true;
       }
     }
-    await attempt("Logout resource owner", () => logout(ownerToken, ownerName));
+    const ownerLoggedOut = await attempt("Logout resource owner", () => logout(ownerToken, ownerName, realmPath));
     if (adminToken && tokensCleared) {
-      if (clientAttempted) {
-        await attempt("Remove authorize client", () =>
-          eraseRecord("Authorize client", clientUrl,
-            agentHeaders(), ownsClient, clients));
-      }
-      if (ownerAttempted) {
-        await attempt("Remove authorize owner", () =>
-          eraseRecord("Authorize owner", ownerUrl,
-            userHeaders(), ownsUser, users));
-      }
+      const clientRemoved = !clientAttempted || await attempt("Remove authorize client", () =>
+        eraseRecord("Authorize client", clientUrl, agentHeaders(), ownsClient, clients));
+      const ownerRemoved = !ownerAttempted || (ownerLoggedOut && await attempt("Remove authorize owner", () =>
+        eraseRecord("Authorize owner", ownerUrl, userHeaders(), ownsUser, users)));
+      if (clientRemoved && ownerRemoved && ownerLoggedOut) realm?.releaseClient(id);
     } else if (adminToken && (clientAttempted || ownerAttempted)) {
       failures.push("Dependent records retained for unresolved token cleanup");
     }
-    await attempt("Logout administrator", () => logout(adminToken, ADMIN_USER));
+    if (!realm) await attempt("Logout administrator", () => logout(adminToken, ADMIN_USER, "/"));
     const inertContext = await htmlContext?.catch(() => undefined);
     if (inertContext) {
       await attempt("Close inert HTML context", () => inertContext.close());

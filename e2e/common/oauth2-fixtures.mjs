@@ -20,7 +20,7 @@
  * the only safe shape here.
  */
 
-import { randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { MessageChannel, Worker } from "node:worker_threads";
 import { ADMIN_USER, getAdminToken, getAuthToken, OPENAM_BASE, PASSWORD, USERNAME } from "./openam-commons.mjs";
 
@@ -1032,6 +1032,49 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
   }
 }
 
+function createClientAssertion(clientId, secret, algorithm) {
+  if (algorithm !== "RS256" && algorithm !== "HS256") {
+    throw new Error("Unsupported fixture client assertion algorithm");
+  }
+
+  const keyPair = algorithm === "RS256" ? generateKeyPairSync("rsa", { modulusLength: 2048 }) : undefined;
+  const header = { alg: algorithm, typ: "JWT" };
+  let registration = {};
+  if (keyPair) {
+    header.kid = randomUUID();
+    const key = { ...keyPair.publicKey.export({ format: "jwk" }), kid: header.kid, use: "sig", alg: algorithm };
+    registration = {
+      [CLIENT_ATTR + "publicKeyLocation"]: "jwks",
+      [CLIENT_ATTR + "jwks"]: JSON.stringify({ keys: [key] }),
+    };
+  }
+
+  const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
+
+  function form(audience) {
+    const now = Math.floor(Date.now() / 1000);
+    const claims = {
+      iss: clientId,
+      sub: clientId,
+      // Restlet's shared-secret verifier also expects the client ID in aud.
+      aud: keyPair ? [audience] : [audience, clientId],
+      iat: now,
+      exp: now + 120,
+      jti: randomUUID(),
+    };
+    const input = `${encode(header)}.${encode(claims)}`;
+    const signature = keyPair
+      ? sign("RSA-SHA256", Buffer.from(input), keyPair.privateKey)
+      : createHmac("sha256", secret).update(input).digest();
+    return {
+      client_assertion_type: "urn:ietf:params:oauth:client-assertion-type:jwt-bearer",
+      client_assertion: `${input}.${signature.toString("base64url")}`,
+    };
+  }
+
+  return { registration, form };
+}
+
 /** Own one introspection client and any tokens issued during the test. */
 export async function withIntrospectionClient({
   ignoreHTTPSErrors,
@@ -1043,10 +1086,17 @@ export async function withIntrospectionClient({
   realm,
   resourceOwner = { username: USERNAME, password: PASSWORD },
   clientData = {},
+  tokenEndpointAuthMethod = "client_secret_basic",
+  allowedScopes = [SCOPE],
+  clientAssertionAlgorithm,
 }, run) {
   const id = prefix + "-" + randomUUID();
   const name = id + "-owner-" + randomUUID();
   const secret = randomUUID();
+  const assertion = clientAssertionAlgorithm === undefined
+    ? undefined
+    : createClientAssertion(id, secret, clientAssertionAlgorithm);
+  const clientSecretPost = () => ({ client_id: id, client_secret: secret });
   const clientsUrl = realm ? realm.configUrl + "/realm-config/agents/OAuth2Client" : OAUTH2_CLIENTS;
   const oauthUrl = realm?.oauthUrl ?? INTROSPECTION_OAUTH2;
   const url = clientsUrl + "/" + encodeURIComponent(id);
@@ -1078,17 +1128,21 @@ export async function withIntrospectionClient({
     return { accessToken, refreshToken };
   }
 
-  async function issueTokens(type, priorRefreshToken) {
-    const operation = `Issue ${type} grant tokens (#${++issuanceCount})`;
-    const form = { grant_type: type, scope: SCOPE };
+  async function requestToken(type, { priorRefreshToken, authentication = { headers: credentials } } = {}) {
+    const form = { ...authentication.form, grant_type: type, scope: SCOPE };
     if (type === "password") {
       Object.assign(form, { username: resourceOwner.username, password: resourceOwner.password });
     } else if (type === "refresh_token") {
       form.refresh_token = priorRefreshToken;
     }
-    const response = await oauth.post(oauthUrl + "/access_token", { headers: credentials, form });
+    const response = await oauth.post(oauthUrl + "/access_token", { headers: authentication.headers, form });
     const body = await response.json().catch(() => undefined);
-    const { accessToken, refreshToken } = adoptTokens(body);
+    return { response, body, ...adoptTokens(body) };
+  }
+
+  async function issueTokens(type, priorRefreshToken) {
+    const operation = `Issue ${type} grant tokens (#${++issuanceCount})`;
+    const { response, body, accessToken, refreshToken } = await requestToken(type, { priorRefreshToken });
     requireStatus(response, 200, operation);
     requireJsonMediaType(response, operation);
     if (!accessToken) throw new Error(operation + ": access_token must be a nonempty string");
@@ -1294,18 +1348,22 @@ export async function withIntrospectionClient({
     const written = await runClientSetup(admin, "Write OAuth2 client", (safeRequest) => ensureClient(adminToken, safeRequest, id, {
       [CLIENT_ATTR + "clientType"]: "Confidential",
       [CLIENT_ATTR + "grantTypes"]: grantTypes.map((type, index) => `[${index}]=${type}`),
-      [CLIENT_ATTR + "tokenEndPointAuthMethod"]: "client_secret_basic",
-      [CLIENT_ATTR + "scopes"]: ["[0]=" + SCOPE],
+      [CLIENT_ATTR + "tokenEndPointAuthMethod"]: tokenEndpointAuthMethod,
+      [CLIENT_ATTR + "scopes"]: allowedScopes.map((scope, index) => `[${index}]=${scope}`),
       sunIdentityServerDeviceStatus: "Active",
       ...clientData,
+      ...assertion?.registration,
       userpassword: secret,
       [CLIENT_NAME]: ["[0]=" + name],
     }, clientsUrl));
     confirmedOwnership = ownsClient(await fixtureJson(written, "Write OAuth2 client"));
     if (!confirmedOwnership) throw new Error("OAuth2 client write did not confirm the test ID and name");
     const { accessToken, refreshToken } = grantType ? await issueTokens(grantType) : {};
-    await run({ id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
-      request: oauth, credentials, adoptTokens });
+    await run({
+      id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
+      request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost,
+      clientAssertionForm: assertion?.form,
+    });
   } catch (error) {
     primaryError = error;
     throw error;

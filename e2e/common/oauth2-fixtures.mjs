@@ -22,7 +22,7 @@
 
 import { randomUUID } from "node:crypto";
 import { MessageChannel, Worker } from "node:worker_threads";
-import { ADMIN_USER, getAdminToken, OPENAM_BASE, PASSWORD, USERNAME } from "./openam-commons.mjs";
+import { ADMIN_USER, getAdminToken, getAuthToken, OPENAM_BASE, PASSWORD, USERNAME } from "./openam-commons.mjs";
 
 export const REALM = "root";
 export const SCOPE = "profile";
@@ -56,10 +56,7 @@ export const RS_CLIENT_SECRET = "rs-secret-0123456789-0123456789-0123456789";
 /** Scopes the specs need the provider to issue. */
 const REQUIRED_SCOPES = ["openid", "profile", "uma_protection", "uma_authorization"];
 
-/**
- * Where the provider stores a consent decision. Any non-empty value keeps `isSaveConsentEnabled` true;
- * `description` is a real user attribute, so storing a decision against it actually works.
- */
+/** Keep the root test provider's save-consent control enabled. */
 const SAVED_CONSENT_ATTRIBUTE = "description";
 
 const CONFIG_VERSION = { "Accept-API-Version": "protocol=1.0,resource=1.0" };
@@ -595,6 +592,13 @@ function isJsonObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+function isCompleteCollection(page) {
+  const rows = page?.result;
+  return Array.isArray(rows) && !page.pagedResultsCookie && !(page.remainingPagedResults > 0)
+    && !(page.totalPagedResults > rows.length)
+    && (page.resultCount === undefined || page.resultCount === rows.length);
+}
+
 export function isInactiveIntrospection(body) {
   return isJsonObject(body) && body.active === false && Object.keys(body).length === 1;
 }
@@ -688,9 +692,8 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     const page = await fixtureJson(response, operation);
     if (!Array.isArray(page?.result)) throw new Error("Invalid " + record.label + " collection");
     const rows = page.result;
-    const complete = !page.pagedResultsCookie && !(page.remainingPagedResults > 0) &&
-      !(page.totalPagedResults > rows.length) && (page.resultCount === undefined || page.resultCount === rows.length) &&
-      rows.every((row) => isJsonObject(row) && nonemptyString(row._id));
+    const complete = isCompleteCollection(page)
+      && rows.every((row) => isJsonObject(row) && nonemptyString(row._id));
     if (!complete) failures.push("Invalid " + record.label + " collection");
     return { rows, complete };
   }
@@ -1342,6 +1345,485 @@ export async function withIntrospectionClient({
     }
     if (failures.length) {
       throw new Error("OAuth2 fixture cleanup failed:\n" + failures.join("\n"), { cause: primaryError });
+    }
+  }
+}
+
+export async function withAuthorizeClient({
+  ignoreHTTPSErrors, browser, consentImplied = true, realm,
+}, run) {
+  const id = "s7pr02-" + randomUUID();
+  const ownerName = id + "-owner";
+  const marker = id + "-fixture";
+  const state = id + " +&=%";
+  const nonce = id + "-nonce";
+  const secret = randomUUID() + randomUUID();
+  const contexts = [];
+  const codes = new Set();
+  const confirmed = new Set();
+  const documents = new WeakMap();
+  const failures = [];
+  const clientsUrl = realm ? realm.configUrl + "/realm-config/agents/OAuth2Client" : OAUTH2_CLIENTS;
+  const clientUrl = clientsUrl + "/" + id;
+  const realmPath = realm ? "/" + realm.name : "/";
+  const providerUrl = realm?.providerUrl ?? `${OPENAM_BASE}/json/realms/${REALM}/realm-config/services/oauth-oidc`;
+  const usersUrl = OPENAM_BASE + "/json/realms/root/users";
+  const ownerUrl = usersUrl + "/" + ownerName;
+  const tokensUrl = OPENAM_BASE + "/frrest/oauth2/token";
+  let adminToken, ownerToken, ownerSession, provider, htmlContext;
+  let clientAttempted = false;
+  let ownerAttempted = false;
+  let authorizeAttempted = false;
+  let primaryError;
+
+  function check(condition, message) {
+    if (!condition) throw new Error(message);
+  }
+
+  function context(extra = {}) {
+    const request = unreportedRequest.newContext({
+      ...extra, ignoreHTTPSErrors, maxRedirects: 0,
+    });
+    contexts.push(request);
+    return request;
+  }
+
+  const admin = context();
+  const anonymous = context();
+  const agentHeaders = () => adminHeaders(adminToken, AGENT_VERSION);
+  const userHeaders = () => adminHeaders(adminToken, {
+    "Accept-API-Version": "protocol=2.1,resource=3.0",
+  });
+  const tokenHeaders = () => ({ iPlanetDirectoryPro: adminToken });
+  const ownsClient = (record) =>
+    record?._id === id && clientNames(record).includes(marker);
+  const ownsUser = (record) =>
+    record?._id === ownerName && [record.cn].flat().includes(marker);
+
+  function ownsCode(record, code) {
+    return isJsonObject(record)
+      && (record._id === undefined || record._id === code)
+      && [
+        ["id", code], ["clientID", id], ["userName", ownerName],
+        ["realm", realmPath], ["tokenName", "access_code"],
+      ].every(([key, value]) =>
+        Array.isArray(record[key])
+        && record[key].length === 1
+        && record[key][0] === value);
+  }
+
+  async function attempt(label, operation) {
+    try {
+      return await operation();
+    } catch (error) {
+      failures.push(label + ": " + error.message);
+      return undefined;
+    }
+  }
+
+  async function read(url, headers) {
+    let response;
+    for (let index = 0; index < 2; index++) {
+      try {
+        response = await admin.get(url, { headers });
+      } catch {
+        if (index === 1) throw new Error("Ownership read failed");
+        continue;
+      }
+      if (!isTransientFailure(response) || index === 1) return response;
+    }
+  }
+
+  async function collection(url, headers, params) {
+    const response = await admin.get(url, { headers, params });
+    requireStatus(response, 200, "Read fixture collection");
+    const body = await response.json();
+    check(isCompleteCollection(body), "Fixture collection must be complete");
+    return body.result;
+  }
+
+  async function clients() {
+    const rows = await collection(clientsUrl, agentHeaders(), {
+      _queryFilter: "true",
+    });
+    return rows.filter((row) =>
+      row._id === id || clientNames(row).includes(marker));
+  }
+
+  async function users() {
+    return collection(usersUrl, userHeaders(), {
+      _queryFilter: `uid eq "${ownerName}"`,
+      _fields: "_id,uid,cn",
+    });
+  }
+
+  async function inspectRecord(label, url, headers, owns, lookup) {
+    const observed = await attempt(label + " ownership read", async () => {
+      const response = await read(url, headers);
+      if (response.status() === 404) return { status: 404 };
+      requireStatus(response, 200, label + " ownership read");
+      const record = await response.json();
+      check(isJsonObject(record), "Expected a JSON object");
+      return { status: 200, record };
+    });
+    const matches = await attempt(label + " collection read", lookup);
+    if ((observed?.status === 200 && !owns(observed.record))
+        || matches?.some((record) => !owns(record))) {
+      failures.push(label + ": foreign record preserved");
+      return "foreign";
+    }
+    if (observed?.status === 404 && matches?.length === 0) return "absent";
+    if (observed?.status === 200 || matches?.length) {
+      confirmed.add(url);
+      if (observed?.status === 404) {
+        failures.push(label + ": direct read falsely reported absence");
+      }
+      if (observed?.status === 200 && matches?.length === 0) {
+        failures.push(label + ": collection omitted an existing record");
+      }
+      return "owned";
+    }
+    return "unresolved";
+  }
+
+  async function eraseRecord(label, url, headers, owns, lookup) {
+    const first = await inspectRecord(label, url, headers, owns, lookup);
+    if (first === "absent") return true;
+    if (first === "foreign") return false;
+    if (first === "unresolved" && !confirmed.has(url)) {
+      failures.push(label + ": ownership could not be confirmed");
+      return false;
+    }
+
+    for (let index = 0; index < 2; index++) {
+      if (index === 1) {
+        const current = await inspectRecord(label, url, headers, owns, lookup);
+        if (current === "absent") return true;
+        if (current !== "owned") {
+          failures.push(label + ": retry requires current ownership");
+          return false;
+        }
+      }
+      let deletion;
+      try {
+        deletion = await admin.delete(url, { headers });
+      } catch {
+        deletion = undefined;
+      }
+      const absent = await attempt(label + " absence verification", async () => {
+        const response = await read(url, headers);
+        const remaining = await lookup();
+        return response.status() === 404 && remaining.length === 0;
+      });
+      if (absent === true) {
+        check(!deletion || deletion.ok() || isTransientFailure(deletion),
+          label + ": deletion was rejected");
+        return true;
+      }
+      if (!isTransientFailure(deletion) || index === 1) {
+        failures.push(label + ": deletion could not be verified");
+        return false;
+      }
+    }
+  }
+
+  async function eraseCode(code) {
+    const url = tokensUrl + "/" + encodeURIComponent(code);
+    let current = await read(url, tokenHeaders());
+    requireStatus(current, 200, "Read returned authorization code before cleanup");
+    check(ownsCode(await current.json(), code),
+      "Returned authorization code ownership mismatch");
+
+    for (let index = 0; index < 2; index++) {
+      let deletion;
+      try {
+        deletion = await admin.delete(url, { headers: tokenHeaders() });
+      } catch {
+        deletion = undefined;
+      }
+      current = await read(url, tokenHeaders());
+      if (current.status() === 404) {
+        check(!deletion || deletion.ok() || isTransientFailure(deletion),
+          "Authorization-code deletion was rejected");
+        return true;
+      }
+      requireStatus(current, 200, "Read authorization code after cleanup");
+      check(ownsCode(await current.json(), code),
+        "Authorization code changed ownership");
+      check(index === 0 && isTransientFailure(deletion),
+        "Authorization-code deletion could not be verified");
+      // The matching record above is fresh evidence for the one permitted retry.
+    }
+  }
+
+  async function validate(token) {
+    const response = await anonymous.post(
+      `${OPENAM_BASE}/json/sessions/${encodeURIComponent(token)}?_action=validate`,
+      {
+        headers: {
+          "Content-Type": "application/json",
+          "Accept-API-Version": "protocol=1.0,resource=1.2",
+        },
+        data: {},
+      });
+    requireStatus(response, 200, "Validate fixture session");
+    const body = await response.json();
+    check(isJsonObject(body) && typeof body.valid === "boolean",
+      "Session validity must be boolean");
+    return body;
+  }
+
+  async function logout(token, uid, expectedRealm) {
+    if (!token) return true;
+    for (let index = 0; index < 2; index++) {
+      const session = await validate(token);
+      if (!session.valid) return true;
+      check(session.uid === uid && session.realm === expectedRealm, "Session ownership mismatch");
+      let response;
+      try {
+        response = await anonymous.post(
+          OPENAM_BASE + "/json/sessions/?_action=logout",
+          {
+            headers: {
+              iPlanetDirectoryPro: token,
+              "Accept-API-Version": "protocol=1.0,resource=1.2",
+            },
+          });
+      } catch {
+        response = undefined;
+      }
+      if (!(await validate(token)).valid) {
+        check(!response || response.ok() || isTransientFailure(response),
+          "Session logout was rejected");
+        return true;
+      }
+      check(index === 0 && isTransientFailure(response),
+        "Session logout could not be verified");
+    }
+  }
+
+  function session() {
+    return ownerSession ??= createOwnerSession();
+  }
+
+  async function createOwnerSession() {
+    ownerAttempted = true;
+    const created = await admin.post(usersUrl + "?_action=create", {
+      headers: userHeaders(),
+      data: {
+        username: ownerName, userpassword: secret,
+        cn: marker, sn: "Authorize",
+      },
+    });
+    check(created.ok(), "Create authorize resource owner failed");
+    const record = await read(ownerUrl, userHeaders());
+    requireStatus(record, 200, "Read authorize resource owner");
+    check(ownsUser(await record.json()), "Resource owner marker mismatch");
+    confirmed.add(ownerUrl);
+    ownerToken = await getAuthToken(context(), ownerName, secret, realm && `${realm.configUrl}/authenticate`);
+    check(nonemptyString(ownerToken), "Resource-owner session is missing");
+    const identity = await validate(ownerToken);
+    const ownsSession = identity.uid === ownerName && identity.realm === realmPath;
+    if (identity.valid && !ownsSession) ownerToken = undefined;
+    check(identity.valid && ownsSession, "Resource-owner session has an unexpected identity or realm");
+    return context({
+      storageState: {
+        cookies: [{
+          name: "iPlanetDirectoryPro", value: ownerToken,
+          domain: new URL(OPENAM_BASE).hostname,
+          path: "/", expires: -1, httpOnly: false,
+          secure: false, sameSite: "Lax",
+        }],
+        origins: [],
+      },
+    });
+  }
+
+  function trackCode(code) {
+    if (nonemptyString(code)) codes.add(code);
+  }
+
+  function captureParameters(value) {
+    for (const code of new URLSearchParams(value).getAll("code")) trackCode(code);
+  }
+
+  function captureUrl(value) {
+    let target;
+    try {
+      target = new URL(value, OPENAM_BASE);
+    } catch {
+      // Preserve observable codes even when the URL itself is malformed.
+      const hash = value.indexOf("#");
+      const pathAndQuery = hash === -1 ? value : value.slice(0, hash);
+      const query = pathAndQuery.indexOf("?");
+      if (query !== -1) captureParameters(pathAndQuery.slice(query));
+      if (hash !== -1) captureParameters(value.slice(hash + 1));
+      return false;
+    }
+    captureParameters(target.search);
+    captureParameters(target.hash.slice(1));
+    return true;
+  }
+
+  async function capture(response) {
+    let validUrls = true;
+    for (const { name, value } of response.headersArray()) {
+      if (name.toLowerCase() === "location" && !captureUrl(value)) validUrls = false;
+    }
+    const text = await response.text();
+    try {
+      const body = JSON.parse(text);
+      for (const code of [body?.code].flat()) trackCode(code);
+    } catch {
+      // Non-JSON responses are inspected as HTML below.
+    }
+    if (/<(?:form|input)\b/i.test(text)) {
+      htmlContext ??= browser.newContext({ javaScriptEnabled: false, ignoreHTTPSErrors });
+      const page = await (await htmlContext).newPage();
+      try {
+        await page.route("**/*", (route) => route.abort());
+        await page.setContent(text);
+        const parsed = await page.evaluate(() => ({
+          codes: Array.from(document.querySelectorAll('input[name="code"]'),
+            (input) => input.value),
+          forms: Array.from(document.forms, (form) => ({
+            method: form.method,
+            action: form.getAttribute("action"),
+            inputs: Array.from(form.querySelectorAll("input"), (input) => ({
+              name: input.name, value: input.value, type: input.type,
+            })),
+          })),
+        }));
+        documents.set(response, parsed.forms);
+        parsed.codes.forEach(trackCode);
+        for (const form of parsed.forms) {
+          if (form.action && !captureUrl(form.action)) validUrls = false;
+        }
+      } finally {
+        await page.close();
+      }
+    }
+    check(validUrls, "Authorization response contains an invalid URL");
+    return response;
+  }
+
+  try {
+    adminToken = realm?.getAdminToken() ?? await runClientSetup(admin, "Authenticate administrator",
+      (request) => getAdminToken(request));
+    check(nonemptyString(adminToken), "Administrator session is missing");
+    if (!realm) {
+      await runClientSetup(admin, "Ensure authorize provider",
+        (request) => ensureProviderConfig(adminToken, request));
+    }
+    const config = await admin.get(providerUrl, { headers: adminHeaders(adminToken, CONFIG_VERSION) });
+    requireStatus(config, 200, "Read authorize provider");
+    provider = await config.json();
+
+    clientAttempted = true;
+    realm?.trackClient(id);
+    await runClientSetup(admin, "Write authorize client",
+      (request) => ensureClient(adminToken, request, id, {
+        userpassword: secret,
+        [CLIENT_NAME]: ["[0]=" + marker],
+        [CLIENT_ATTR + "clientType"]: "Confidential",
+        [CLIENT_ATTR + "redirectionURIs"]: ["[0]=" + REDIRECT_URI],
+        [CLIENT_ATTR + "scopes"]: ["[0]=openid", "[1]=profile"],
+        [CLIENT_ATTR + "defaultScopes"]: ["[0]=openid", "[1]=profile"],
+        [CLIENT_ATTR + "grantTypes"]: ["[0]=authorization_code"],
+        [CLIENT_ATTR + "responseTypes"]: ["[0]=code"],
+        [CLIENT_ATTR + "tokenEndPointAuthMethod"]: "client_secret_basic",
+        isConsentImplied: consentImplied,
+        sunIdentityServerDeviceStatus: "Active",
+      }, clientsUrl));
+    const written = await read(clientUrl, agentHeaders());
+    requireStatus(written, 200, "Read authorize client");
+    check(ownsClient(await written.json()), "Authorize client marker mismatch");
+    confirmed.add(clientUrl);
+
+    const { challenge } = await pkce();
+    function url(parameters = {}) {
+      const params = new URLSearchParams({
+        response_type: "code", client_id: id, redirect_uri: REDIRECT_URI,
+        scope: "openid profile", state, nonce,
+        code_challenge: challenge, code_challenge_method: "S256",
+        ...parameters,
+      });
+      return realm ? realm.endpoint("query", "/authorize", params)
+        : `${OPENAM_BASE}/oauth2/authorize?${params}`;
+    }
+    await run({
+      id, ownerName, state, nonce, provider, url, session,
+      issuer: realm?.oauthUrl ?? `${OPENAM_BASE}/oauth2`,
+      forms: (response) => documents.get(response) ?? [],
+      get: async (parameters = {}, authenticated = false) => {
+        const request = authenticated ? await session() : anonymous;
+        authorizeAttempted = true;
+        return capture(await request.get(url(parameters)));
+      },
+      approve: async (parameters, csrf) => {
+        const request = await session();
+        authorizeAttempted = true;
+        return capture(await request.post(url(parameters), {
+          form: { decision: "allow", save_consent: "on", csrf },
+        }));
+      },
+      validateSession: async () => {
+        check(nonemptyString(ownerToken), "No resource-owner session to validate");
+        return validate(ownerToken);
+      },
+      readOwner: async (attribute) => {
+        const response = await admin.get(ownerUrl, {
+          headers: userHeaders(), params: { _fields: attribute },
+        });
+        requireStatus(response, 200, "Read resource-owner profile");
+        return response.json();
+      },
+    });
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    let tokensCleared = true;
+    if (adminToken && authorizeAttempted) {
+      for (const code of codes) {
+        const removed = await attempt("Remove authorization code",
+          () => eraseCode(code));
+        if (removed !== true) tokensCleared = false;
+      }
+      // Check the empty postcondition only after every captured code was removed.
+      if (tokensCleared) {
+        const empty = await attempt("Verify authorization-code collection empty",
+          async () => {
+            const rows = await collection(tokensUrl, tokenHeaders(), {
+              _queryId: `userName=${ownerName},clientID=${id},realm=${realmPath}`,
+            });
+            check(rows.length === 0, "Authorization-code collection is not empty");
+            return true;
+          });
+        tokensCleared = empty === true;
+      }
+    }
+    const ownerLoggedOut = await attempt("Logout resource owner", () => logout(ownerToken, ownerName, realmPath));
+    if (adminToken && tokensCleared) {
+      const clientRemoved = !clientAttempted || await attempt("Remove authorize client", () =>
+        eraseRecord("Authorize client", clientUrl, agentHeaders(), ownsClient, clients));
+      const ownerRemoved = !ownerAttempted || (ownerLoggedOut && await attempt("Remove authorize owner", () =>
+        eraseRecord("Authorize owner", ownerUrl, userHeaders(), ownsUser, users)));
+      if (clientRemoved && ownerRemoved && ownerLoggedOut) realm?.releaseClient(id);
+    } else if (adminToken && (clientAttempted || ownerAttempted)) {
+      failures.push("Dependent records retained for unresolved token cleanup");
+    }
+    if (!realm) await attempt("Logout administrator", () => logout(adminToken, ADMIN_USER, "/"));
+    const inertContext = await htmlContext?.catch(() => undefined);
+    if (inertContext) {
+      await attempt("Close inert HTML context", () => inertContext.close());
+    }
+    for (const request of contexts) {
+      await attempt("Dispose authorize context", () => request.dispose());
+    }
+    if (failures.length) {
+      throw new Error("Authorize fixture cleanup failed:\n" + failures.join("\n"),
+        { cause: primaryError });
     }
   }
 }

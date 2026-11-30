@@ -74,3 +74,82 @@ test("response_mode=fragment returns the code and state in the fragment",
       expectCode(expectCallback(response, true), fixture, true);
     });
   });
+
+test("response_mode=form_post returns matching hidden fields and action query",
+  async ({ ignoreHTTPSErrors, browser }) => {
+    await withAuthorizeClient({ ignoreHTTPSErrors, browser }, async (fixture) => {
+      expect(fixture.provider.advancedOAuth2Config.clientsCanSkipConsent).toBe(true);
+      const response = await fixture.get({ response_mode: "form_post" }, true);
+      expect(response.status()).toBe(200);
+      expect(response.headers()["content-type"]).toBe("text/html;charset=UTF-8");
+      expect(response.headers().location).toBeUndefined();
+      expectNoCache(response);
+
+      const forms = fixture.forms(response);
+      expect(forms).toHaveLength(1);
+      const [form] = forms;
+      expect(form.method).toBe("post");
+      expect(form.inputs.every((input) => input.type === "hidden")).toBe(true);
+      const parameters = new URLSearchParams(form.inputs.map(({ name, value }) => [name, value]));
+      expectCode(parameters, fixture);
+
+      const action = new URL(form.action);
+      expect(action.hash).toBe("");
+      // Restlet duplicates the response in the action query.
+      // The target action is the registered callback without these parameters.
+      expect([...action.searchParams.entries()].sort())
+        .toEqual([...parameters.entries()].sort());
+      action.search = "";
+      expect(action.href).toBe(REDIRECT_URI);
+      await expectAutomaticPost(response, browser, ignoreHTTPSErrors, form);
+    });
+  });
+
+for (const mode of ["form_post", "fragment"]) {
+  test(`response_mode=${mode} keeps invalid_scope in the callback query`,
+    async ({ ignoreHTTPSErrors, browser }) => {
+      await withAuthorizeClient({ ignoreHTTPSErrors, browser }, async (fixture) => {
+        const response = await fixture.get({
+          response_mode: mode, scope: "s7pr02-invalid-scope",
+        });
+        // Restlet selects error placement from response_type=code.
+        // The target contract applies the requested response mode to errors.
+        expectError(response, fixture, "invalid_scope",
+          "Unknown/invalid scope(s): [s7pr02-invalid-scope]");
+      });
+    });
+}
+
+async function expectAutomaticPost(response, browser, ignoreHTTPSErrors, form) {
+  const context = await browser.newContext({ ignoreHTTPSErrors, serviceWorkers: "block" });
+  try {
+    const renderUrl = "http://s7pr02.invalid/response";
+    const html = await response.text();
+    await context.route("**/*", (route) => {
+      if (route.request().url() === renderUrl) {
+        return route.fulfill({
+          status: 200, contentType: response.headers()["content-type"], body: html,
+        });
+      }
+      return route.fulfill({
+        status: 200, contentType: "text/plain", body: "captured",
+      });
+    });
+    const page = await context.newPage();
+    const [request] = await Promise.all([
+      page.waitForRequest((candidate) =>
+        candidate.isNavigationRequest() && candidate.url() !== renderUrl,
+      { timeout: 5000 }),
+      page.goto(renderUrl, { waitUntil: "commit" }),
+    ]);
+    expect(request.method()).toBe("POST");
+    expect(request.url()).toBe(new URL(form.action).href);
+    expect(request.headers()["content-type"])
+      .toMatch(/^application\/x-www-form-urlencoded(?:;|$)/i);
+    const submitted = new URLSearchParams(request.postData() ?? "");
+    expect([...submitted.entries()].sort())
+      .toEqual(form.inputs.map(({ name, value }) => [name, value]).sort());
+  } finally {
+    await context.close();
+  }
+}

@@ -57,10 +57,9 @@ export const RS_CLIENT_SECRET = "rs-secret-0123456789-0123456789-0123456789";
 const REQUIRED_SCOPES = ["openid", "profile", "uma_protection", "uma_authorization"];
 
 /**
- * Where the provider stores a consent decision. Any non-empty value keeps `isSaveConsentEnabled` true;
- * `description` is a real user attribute, so storing a decision against it actually works.
+ * Default consent storage for test deployments. The OpenDJ identity store allows writes to postalAddress.
  */
-const SAVED_CONSENT_ATTRIBUTE = "description";
+const SAVED_CONSENT_ATTRIBUTE = "postalAddress";
 
 const CONFIG_VERSION = { "Accept-API-Version": "protocol=1.0,resource=1.0" };
 const AGENT_VERSION = { "Accept-API-Version": "protocol=2.0,resource=1.0" };
@@ -1310,8 +1309,10 @@ export async function withAuthorizeClient({
         check(nonemptyString(ownerToken), "No resource-owner session to validate");
         return validate(ownerToken);
       },
-      readOwner: async () => {
-        const response = await admin.get(ownerUrl, { headers: userHeaders() });
+      readOwner: async (attribute) => {
+        const response = await admin.get(ownerUrl, {
+          headers: userHeaders(), params: { _fields: attribute },
+        });
         requireStatus(response, 200, "Read resource-owner profile");
         return response.json();
       },

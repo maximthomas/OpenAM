@@ -142,6 +142,7 @@ async function expectClaimsSupport(realm, client, supported) {
   const discovery = await discover(realm, client);
   expect(discovery?.claims_parameter_supported === supported,
     "Discovery reports claims_parameter_supported=" + supported).toBe(true);
+  return discovery;
 }
 
 function expectCallback(response, label) {
@@ -165,7 +166,7 @@ function nonempty(value) {
   return typeof value === "string" && value.trim().length > 0;
 }
 
-async function authorizeCode(realm, client, session, { state, claims, label }) {
+async function authorizeCode(realm, client, session, { state, claims, issuer, label }) {
   const verifier = randomBytes(32).toString("base64url");
   const challenge = createHash("sha256").update(verifier).digest("base64url");
   const params = authorizeParams(client, state, {
@@ -178,7 +179,7 @@ async function authorizeCode(realm, client, session, { state, claims, label }) {
   const callback = expectCallback(response, label);
   const code = callback.get("code");
   expect(nonempty(code), label + " issues a nonempty code").toBe(true);
-  expectQuery(callback, { code, state, scope: OPENID_SCOPE, client_id: client.id, iss: realm.oauthUrl }, label);
+  expectQuery(callback, { code, state, scope: OPENID_SCOPE, client_id: client.id, iss: issuer }, label);
   return { code, verifier };
 }
 
@@ -223,7 +224,10 @@ test("claims requests given_name without the profile scope", async ({ ignoreHTTP
     },
     isConsentImplied: true,
   }, async (realm, client) => {
-    await expectClaimsSupport(realm, client, true);
+    const { issuer } = await expectClaimsSupport(realm, client, true);
+    expect(nonempty(issuer), "Discovery advertises a nonempty issuer").toBe(true);
+    expect(parsedUrl(issuer, "Discovery issuer").href === new URL(realm.oauthUrl).href,
+      "Discovery issuer identifies the realm").toBe(true);
     const owner = await realm.createUser();
     const session = await realm.createSession(owner);
 
@@ -232,10 +236,12 @@ test("claims requests given_name without the profile scope", async ({ ignoreHTTP
     const requested = await authorizeCode(realm, client, session, {
       state: "claims-requested",
       claims: JSON.stringify({ userinfo: { given_name: null } }),
+      issuer,
       label: withClaims,
     });
     const control = await authorizeCode(realm, client, session, {
       state: "claims-omitted",
+      issuer,
       label: withoutClaims,
     });
     expect(requested.code === control.code, "Authorize issues distinct codes").toBe(false);

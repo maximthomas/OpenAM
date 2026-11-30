@@ -16,7 +16,7 @@
 
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
-import { SCOPE, withIntrospectionClient } from "../common/oauth2-fixtures.mjs";
+import { SCOPE, isInactiveIntrospection, withIntrospectionClient } from "../common/oauth2-fixtures.mjs";
 
 test.use({ trace: "off", screenshot: "off" });
 
@@ -161,6 +161,46 @@ for (const method of AUTH_METHODS) {
       const issued = await fixture.requestToken("client_credentials");
       expectIssued(issued, "Basic succeeds without registered openid");
       await expectActive(fixture, issued.accessToken, "access_token", "Token from Basic");
+    });
+  });
+}
+
+for (const method of AUTH_METHODS) {
+  test(`enforces ${method} during a refresh grant and rotates the token`, async ({ ignoreHTTPSErrors }) => {
+    await withClient(ignoreHTTPSErrors, {
+      tokenEndpointAuthMethod: method,
+      allowedScopes: [SCOPE, "openid"],
+      clientAssertionAlgorithm: method === "private_key_jwt" ? "RS256" : undefined,
+      additionalGrantTypes: ["password", "refresh_token"],
+      requireRefreshRotation: true,
+      allowInactiveBeforeCleanup: true,
+    }, async (fixture) => {
+      const authenticate = await registeredAuthentication(fixture, method);
+      const original = await fixture.requestToken("password", { authentication: authenticate() });
+      expectIssued(original, "Issue original grant");
+      expect(Boolean(original.refreshToken) && original.refreshToken !== original.accessToken,
+        "Original grant includes a distinct nonempty refresh token").toBe(true);
+
+      const rejected = await fixture.requestToken("refresh_token", { priorRefreshToken: original.refreshToken });
+      expectRejected(rejected, 401, METHOD_ERROR, "Refresh with mismatched Basic method", BASIC_CHALLENGE);
+      await expectActive(fixture, original.refreshToken, "refresh_token", "Original refresh token after rejection");
+      await expectActive(fixture, original.accessToken, "access_token", "Original access token after rejection");
+
+      const rotated = await fixture.requestToken("refresh_token", {
+        priorRefreshToken: original.refreshToken,
+        authentication: authenticate(),
+      });
+      expectIssued(rotated, "Refresh with registered method");
+      expect(Boolean(rotated.refreshToken) && rotated.refreshToken !== original.refreshToken
+        && rotated.refreshToken !== rotated.accessToken,
+      "Refresh issues a distinct replacement refresh token").toBe(true);
+
+      const originalState = await fixture.introspect(
+        original.refreshToken, "refresh_token", "POST", "Original refresh token after exchange",
+      );
+      expect(isInactiveIntrospection(originalState), "Original refresh token is inactive after exchange").toBe(true);
+      await expectActive(fixture, rotated.refreshToken, "refresh_token", "Replacement refresh token");
+      await expectActive(fixture, rotated.accessToken, "access_token", "Replacement access token");
     });
   });
 }

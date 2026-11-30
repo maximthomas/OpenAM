@@ -1080,6 +1080,7 @@ export async function withIntrospectionClient({
   ignoreHTTPSErrors,
   grantType,
   requireRefreshToken = true,
+  requireRefreshRotation = false,
   prefix = "s7a",
   additionalGrantTypes = [],
   allowInactiveBeforeCleanup = false,
@@ -1338,9 +1339,15 @@ export async function withIntrospectionClient({
       requireStatus(provider, 200, "Read realm OAuth2 provider");
       requireJsonMediaType(provider, "Read realm OAuth2 provider");
     }
-    if (grantTypes.includes("password") && requireRefreshToken &&
-        (await fixtureJson(provider, "Read OAuth2 provider"))?.coreOAuth2Config?.issueRefreshToken !== true) {
-      throw new Error(`Provider must enable issueRefreshToken for the password grant fixture (HTTP ${provider.status()})`);
+    const requiresRefreshIssuance = grantTypes.includes("password") && requireRefreshToken;
+    if (requiresRefreshIssuance || requireRefreshRotation) {
+      const config = (await fixtureJson(provider, "Read OAuth2 provider"))?.coreOAuth2Config;
+      if (config?.issueRefreshToken !== true) {
+        throw new Error(`Provider must enable issueRefreshToken for the password grant fixture (HTTP ${provider.status()})`);
+      }
+      if (requireRefreshRotation && config.issueRefreshTokenOnRefreshedToken !== true) {
+        throw new Error(`Provider must enable issueRefreshTokenOnRefreshedToken for the refresh grant fixture (HTTP ${provider.status()})`);
+      }
     }
     requireStatus(await admin.get(url, { headers }), 404, "Verify test client ID is unused");
     attemptedWrite = true;

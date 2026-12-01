@@ -91,9 +91,11 @@ function checkedUrl(value, requestUrl, expectedUrl, label) {
   return url;
 }
 
-function expectLoginRedirect(response, formUrl) {
+function expectLoginRedirect(response, formUrl, realmPath) {
   expect(response.status(), "Live device code redirects directly to login").toBe(301);
   const login = checkedUrl(response.headers().location, formUrl, OPENAM_BASE + "/UI/Login", "Login redirect");
+  const realms = login.searchParams.getAll("realm");
+  expect(realms.length === 1 && realms[0] === realmPath, "Login targets the isolated device realm").toBe(true);
   const destinations = login.searchParams.getAll("goto");
   expect(destinations.length === 1 && destinations[0] === formUrl,
     "Login returns to the nested device form").toBe(true);
@@ -267,13 +269,13 @@ test("rejects an already approved device user code before redemption", async ({ 
 });
 
 async function exerciseExpiredCode(fixture, formUrl) {
-  const { anonymous } = fixture;
+  const { anonymous, realm } = fixture;
   const liveCsrf = await entryCsrf(anonymous, formUrl);
   return withDeviceGrant(fixture, async (device) => {
     expect(device.expiresIn === EXPIRY_LIFETIME, "Device authorization expires in five seconds").toBe(true);
     await confirmLiveDevice(fixture, device);
     const live = await submitCode(anonymous, formUrl, device, liveCsrf);
-    expectLoginRedirect(live, formUrl);
+    expectLoginRedirect(live, formUrl, "/" + realm.name);
     const expiredCsrf = await entryCsrf(anonymous, formUrl);
     await waitForExpiry(device);
 

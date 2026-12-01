@@ -1090,6 +1090,7 @@ export async function withIntrospectionClient({
   tokenEndpointAuthMethod = "client_secret_basic",
   allowedScopes = [SCOPE],
   clientAssertionAlgorithm,
+  expectedIdTokenInfoClientAuthentication,
 }, run) {
   const id = prefix + "-" + randomUUID();
   const name = id + "-owner-" + randomUUID();
@@ -1349,10 +1350,19 @@ export async function withIntrospectionClient({
         throw new Error(`Provider must enable issueRefreshTokenOnRefreshedToken for the refresh grant fixture (HTTP ${provider.status()})`);
       }
     }
+    if (expectedIdTokenInfoClientAuthentication !== undefined) {
+      const config = await fixtureJson(provider, "Read OAuth2 provider");
+      if (config?.advancedOIDCConfig?.idTokenInfoClientAuthenticationEnabled !== expectedIdTokenInfoClientAuthentication ||
+          config?.advancedOIDCConfig?.storeOpsTokens !== false || config?.coreOAuth2Config?.issueRefreshToken !== true) {
+        throw new Error("Unexpected ID token info provider settings (HTTP " + provider.status() + ")");
+      }
+    }
     requireStatus(await admin.get(url, { headers }), 404, "Verify test client ID is unused");
     attemptedWrite = true;
     realm?.trackClient(id);
-    const written = await runClientSetup(admin, "Write OAuth2 client", (safeRequest) => ensureClient(adminToken, safeRequest, id, {
+    const writeClient = (operation, data) => runClientSetup(admin, operation,
+      (safeRequest) => ensureClient(adminToken, safeRequest, id, data, clientsUrl));
+    const registration = {
       [CLIENT_ATTR + "clientType"]: "Confidential",
       [CLIENT_ATTR + "grantTypes"]: grantTypes.map((type, index) => `[${index}]=${type}`),
       [CLIENT_ATTR + "tokenEndPointAuthMethod"]: tokenEndpointAuthMethod,
@@ -1362,14 +1372,31 @@ export async function withIntrospectionClient({
       ...assertion?.registration,
       userpassword: secret,
       [CLIENT_NAME]: ["[0]=" + name],
-    }, clientsUrl));
+    };
+    const written = await writeClient("Write OAuth2 client", registration);
     confirmedOwnership = ownsClient(await fixtureJson(written, "Write OAuth2 client"));
     if (!confirmedOwnership) throw new Error("OAuth2 client write did not confirm the test ID and name");
+    async function readOwnedClient(operation) {
+      const response = await admin.get(url, { headers });
+      requireStatus(response, 200, operation);
+      requireJsonMediaType(response, operation);
+      const record = await fixtureJson(response, operation);
+      if (!ownsClient(record)) throw new Error(operation + ": unexpected OAuth2 client ID or name");
+      return record;
+    }
+    async function setIdTokenSignedResponseAlgorithm(algorithm) {
+      const attribute = CLIENT_ATTR + "idTokenSignedResponseAlg";
+      await readOwnedClient("Verify OAuth2 client ownership before updating ID token algorithm");
+      await writeClient("Update registered ID token algorithm", { ...registration, [attribute]: algorithm });
+      const updated = await readOwnedClient("Read back registered ID token algorithm");
+      if (updated[attribute] !== algorithm) throw new Error("Registered ID token algorithm was not persisted");
+    }
+
     const { accessToken, refreshToken } = grantType ? await issueTokens(grantType) : {};
     await run({
       id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
       request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost,
-      clientAssertionForm: assertion?.form,
+      clientAssertionForm: assertion?.form, setIdTokenSignedResponseAlgorithm,
     });
   } catch (error) {
     primaryError = error;

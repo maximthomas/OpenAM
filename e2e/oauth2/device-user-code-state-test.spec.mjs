@@ -14,6 +14,7 @@
  * Copyright 2026 3A Systems, LLC.
  */
 
+import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { expect, test } from "@playwright/test";
 import { OPENAM_BASE } from "../common/openam-commons.mjs";
@@ -25,7 +26,6 @@ import {
 test.use({ trace: "off", screenshot: "off" });
 
 const DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code";
-const APPROVAL_LIFETIME = 300;
 const EXPIRY_LIFETIME = 5;
 const TOKEN_FIELDS = ["access_token", "refresh_token", "id_token"];
 
@@ -66,11 +66,18 @@ function submitCode(context, url, device, csrf, fields = {}) {
   return context.post(url, { form: { user_code: device.userCode, csrf, ...fields } });
 }
 
-async function expectRejection(response) {
+async function expectEntryError(response, submittedCsrf) {
   const model = await htmlModel(response, "main-device");
-  expect(model.errorCode === "not_found", "Device form reports not_found").toBe(true);
-  expect(Boolean(model.done), "Rejected device form is incomplete").toBe(false);
-  requireText(model.csrf, "Rejected device form has a CSRF token");
+  expect(model.errorCode === "not_found", "Device entry error reports not_found").toBe(true);
+  expect(Boolean(model.done), "Device entry error is incomplete").toBe(false);
+  const csrf = requireText(model.csrf, "Device entry error has a CSRF token");
+  expect(csrf !== submittedCsrf, "Device entry error replaces the submitted CSRF token").toBe(true);
+  return csrf;
+}
+
+async function verifyEntryErrorCsrf(context, formUrl, csrf) {
+  // An empty code exercises CSRF validation without acting on a device grant.
+  await expectEntryError(await context.post(formUrl, { form: { user_code: "", csrf } }), csrf);
 }
 
 function checkedUrl(value, requestUrl, expectedUrl, label) {
@@ -92,25 +99,24 @@ function expectLoginRedirect(response, formUrl) {
     "Login returns to the nested device form").toBe(true);
 }
 
-async function issueDevice({ realm, client }, fallbackLifetime) {
-  const { verifier, challenge } = await pkce();
+async function issueDevice({ realm, client }, device) {
+  const { verifier, challenge } = await pkce(randomBytes(32).toString("base64url"));
+  device.verifier = verifier;
+  device.state = challenge;
+  device.issuanceAttempted = true;
   const response = await client.request.post(realm.oauthUrl + "/device/code", {
     form: {
-      client_id: client.id, scope: SCOPE, response_type: "code",
+      client_id: client.id, scope: SCOPE, response_type: "code", state: device.state,
       code_challenge: challenge, code_challenge_method: "S256",
     },
   });
-  const receivedAt = performance.now();
+  device.receivedAt = performance.now();
   const body = await response.json().catch(() => undefined);
   client.adoptTokens(body);
-  const expiresIn = body?.expires_in;
-  const lifetime = Number.isFinite(expiresIn) && expiresIn > 0 ? expiresIn : fallbackLifetime;
-  return {
-    response, expiresIn, verifier, deadline: receivedAt + lifetime * 1000,
-    userCode: nonemptyString(body?.user_code) ? body.user_code : undefined,
-    deviceCode: nonemptyString(body?.device_code) ? body.device_code : undefined,
-    terminal: false,
-  };
+  device.expiresIn = body?.expires_in;
+  device.userCode = nonemptyString(body?.user_code) ? body.user_code : undefined;
+  device.deviceCode = nonemptyString(body?.device_code) ? body.device_code : undefined;
+  return response;
 }
 
 async function pollDevice({ realm, client }, device, withVerifier = true) {
@@ -135,15 +141,31 @@ function expectTokenError({ response, body }, status, error) {
 
 function confirmDeclined(outcome, device) {
   expectTokenError(outcome, 403, "authorization_declined");
+  if (!device.ownershipConfirmed) {
+    throw new Error("Device code returned authorization_declined before its ownership was confirmed");
+  }
   device.terminal = true;
+}
+
+function pendingPoll({ response, body }) {
+  return response.status() === 400 && ["authorization_pending", "slow_down"].includes(body?.error);
+}
+
+async function confirmLiveDevice(fixture, device) {
+  // The unique verifier ties a pending response to this issuance without redeeming the grant.
+  const outcome = await pollDevice(fixture, device);
+  expect(pendingPoll(outcome), "Live device poll returns authorization_pending or slow_down").toBe(true);
+  expectTokenError(outcome, 400, outcome.body.error);
+  device.ownershipConfirmed = true;
 }
 
 async function waitForExpiry(device) {
   // Use the response receipt as the start and wait strictly past the advertised lifetime.
-  let remaining = device.deadline - performance.now();
+  const deadline = device.receivedAt + EXPIRY_LIFETIME * 1000;
+  let remaining = deadline - performance.now();
   while (remaining >= 0) {
     await delay(Math.floor(remaining) + 1);
-    remaining = device.deadline - performance.now();
+    remaining = deadline - performance.now();
   }
 }
 
@@ -169,100 +191,77 @@ async function withCleanup(run, cleanup) {
   }
 }
 
-async function finishDeviceCleanup(fixture, device, outcome) {
-  const status = outcome.response.status();
-  if (status === 200 || status === 401 && outcome.body?.error === "expired_token") {
-    outcome = await pollDevice(fixture, device);
-  }
-  confirmDeclined(outcome, device);
-}
-
 async function cleanupDevice(fixture, device) {
-  if (!device.userCode && !device.deviceCode) return;
-
-  if (device.deviceCode) {
-    const first = await pollDevice(fixture, device);
-    const pending = first.response.status() === 400 &&
-      ["authorization_pending", "slow_down"].includes(first.body?.error);
-    if (!pending) {
-      await finishDeviceCleanup(fixture, device, first);
-      return;
-    }
+  if (!device.deviceCode) {
+    throw new Error("Device code is unavailable. User code ownership cannot be verified");
   }
 
-  const { realm, session, anonymous } = fixture;
-  const formUrl = realm.oauthUrl + "/device/user";
-  const checkUserCode = async (context) => {
-    const csrf = await entryCsrf(context, formUrl);
-    await expectRejection(await submitCode(context, formUrl, device, csrf));
-  };
-  let declineError;
-  if (session && device.userCode) {
-    try {
-      const csrf = await entryCsrf(session, formUrl);
-      const decline = await submitCode(session, formUrl, device, csrf, { decision: "deny", save_consent: "off" });
-      const model = await htmlModel(decline, "main-device");
-      expect(model.done === true || model.errorCode === "not_found", "Cleanup declines the device code").toBe(true);
-      if (device.deviceCode) {
-        await finishDeviceCleanup(fixture, device, await pollDevice(fixture, device));
-      } else {
-        await checkUserCode(session);
-      }
-      return;
-    } catch (error) {
-      declineError = error;
-    }
+  const outcome = await pollDevice(fixture, device);
+  if (outcome.response.status() === 200) {
+    expectMediaType(outcome.response, "application/json");
+    requireText(outcome.tokens.accessToken, "Device cleanup redemption issues an access token");
+  } else if (outcome.response.status() === 401 && outcome.body?.error === "expired_token") {
+    expectTokenError(outcome, 401, "expired_token");
+  } else if (pendingPoll(outcome)) {
+    throw new Error("Device code is pending. Cleanup cannot verify removal through the token endpoint");
+  } else {
+    confirmDeclined(outcome, device);
+    return;
   }
 
-  try {
-    await waitForExpiry(device);
-    if (device.deviceCode) {
-      await finishDeviceCleanup(fixture, device, await pollDevice(fixture, device));
-    } else {
-      await checkUserCode(session ?? anonymous);
-    }
-  } catch (error) {
-    throw declineError ? combinedFailure(declineError, error) : error;
-  }
+  device.ownershipConfirmed = true;
+  confirmDeclined(await pollDevice(fixture, device), device);
 }
 
-async function withDeviceGrant(fixture, fallbackLifetime, run) {
-  const device = await issueDevice(fixture, fallbackLifetime);
+async function withDeviceGrant(fixture, run) {
+  const device = { issuanceAttempted: false, ownershipConfirmed: false, terminal: false };
   return withCleanup(async () => {
-    expect(device.response.status(), "Device authorization status").toBe(200);
-    expectMediaType(device.response, "application/json");
+    const response = await issueDevice(fixture, device);
+    expect(response.status(), "Device authorization status").toBe(200);
+    expectMediaType(response, "application/json");
     requireText(device.userCode, "Device authorization returns a user code");
     requireText(device.deviceCode, "Device authorization returns a device code");
     return run(device);
   }, async () => {
-    if (!device.terminal) await cleanupDevice(fixture, device);
+    if (!device.issuanceAttempted || device.terminal) return;
+    try {
+      await cleanupDevice(fixture, device);
+    } catch (error) {
+      fixture.client.retainForCleanup();
+      throw error;
+    }
   });
 }
 
 test("rejects an already approved device user code before redemption", async ({ ignoreHTTPSErrors }) => {
-  test.setTimeout(420_000);
-  await withConsentClient({ ignoreHTTPSErrors, device: true }, async (fixture) => {
+  // Requiring consent in this realm makes entry read-only before we verify the issuance in the model.
+  await withConsentClient({ ignoreHTTPSErrors, device: true, clientsCanSkipConsent: false }, async (fixture) => {
     const { realm, client, session } = fixture;
     const formUrl = realm.oauthUrl + "/device/user";
-    await withDeviceGrant(fixture, APPROVAL_LIFETIME, async (device) => {
+    await withDeviceGrant(fixture, async (device) => {
+      await confirmLiveDevice(fixture, device);
       const entry = await submitCode(session, formUrl, device, await entryCsrf(session, formUrl));
       const { oauth2Data } = await htmlModel(entry, "main-authorize");
       expect(oauth2Data?.clientId === client.id, "Consent identifies the device client").toBe(true);
       expect(oauth2Data?.userCode === device.userCode, "Consent identifies the issued user code").toBe(true);
+      expect(oauth2Data?.state === device.state, "Consent identifies the issuance").toBe(true);
       const csrf = requireText(oauth2Data?.csrf, "Device consent has a CSRF token");
       const target = checkedUrl(oauth2Data.formTarget, formUrl, formUrl, "Device consent target");
+      expect(target.href === new URL(formUrl).href, "Device consent target has no query or fragment").toBe(true);
       const approval = await submitCode(session, target.href, device, csrf, { decision: "allow", save_consent: "off" });
       const model = await htmlModel(approval, "main-device");
       expect(model.done === true, "Device approval is complete").toBe(true);
 
-      const replay = await submitCode(session, formUrl, device, await entryCsrf(session, formUrl));
-      await expectRejection(replay);
+      const replayCsrf = await entryCsrf(session, formUrl);
+      const replay = await submitCode(session, formUrl, device, replayCsrf);
+      const retryCsrf = await expectEntryError(replay, replayCsrf);
 
       const { response, tokens } = await pollDevice(fixture, device);
       expect(response.status(), "First redemption retains approval").toBe(200);
       expectMediaType(response, "application/json");
       requireText(tokens.accessToken, "Approved device grant issues an access token");
       confirmDeclined(await pollDevice(fixture, device), device);
+      await verifyEntryErrorCsrf(session, formUrl, retryCsrf);
     });
   });
 });
@@ -270,8 +269,9 @@ test("rejects an already approved device user code before redemption", async ({ 
 async function exerciseExpiredCode(fixture, formUrl) {
   const { anonymous } = fixture;
   const liveCsrf = await entryCsrf(anonymous, formUrl);
-  return withDeviceGrant(fixture, EXPIRY_LIFETIME, async (device) => {
+  return withDeviceGrant(fixture, async (device) => {
     expect(device.expiresIn === EXPIRY_LIFETIME, "Device authorization expires in five seconds").toBe(true);
+    await confirmLiveDevice(fixture, device);
     const live = await submitCode(anonymous, formUrl, device, liveCsrf);
     expectLoginRedirect(live, formUrl);
     const expiredCsrf = await entryCsrf(anonymous, formUrl);
@@ -293,9 +293,10 @@ async function exerciseExpiredCode(fixture, formUrl) {
       confirmDeclined(expired, device);
       throw new Error("CTS grant disappeared after the presence probe; expiry was not confirmed");
     }
-    await expectRejection(rejected);
+    const retryCsrf = await expectEntryError(rejected, expiredCsrf);
     expectTokenError(expired, 401, "expired_token");
     confirmDeclined(await pollDevice(fixture, device), device);
+    await verifyEntryErrorCsrf(anonymous, formUrl, retryCsrf);
     return true;
   });
 }

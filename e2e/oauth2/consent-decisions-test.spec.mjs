@@ -149,7 +149,10 @@ async function consentModel(response, client, userCode) {
   if (userCode) {
     expect(oauth2Data.userCode === userCode, "Consent identifies the issued user code").toBe(true);
   }
-  return requireText(oauth2Data.csrf, "Consent CSRF is nonempty");
+  return {
+    csrf: requireText(oauth2Data.csrf, "Consent CSRF is nonempty"),
+    formTarget: oauth2Data.formTarget,
+  };
 }
 
 async function readConsent(fixture, saved) {
@@ -157,7 +160,7 @@ async function readConsent(fixture, saved) {
   const response = await fixture.session.get(request.url);
   adoptCallbackTokens(fixture.client, response);
   const failures = [];
-  const csrf = await check(failures, "Check saved consent read-back", async () => {
+  const consent = await check(failures, "Check saved consent read-back", async () => {
     if (saved) {
       assertCallback(response, request, "allow");
       return;
@@ -166,7 +169,7 @@ async function readConsent(fixture, saved) {
   });
   await consumeCallbackCodes(fixture, response, request, failures, "Consume read-back authorization code");
   finishChecks(failures);
-  return { ...request, csrf };
+  return { ...request, csrf: consent?.csrf };
 }
 
 async function assertCsrfError(response) {
@@ -242,10 +245,8 @@ async function deviceEntryCsrf({ realm, session }) {
   return requireText(entry.csrf, "Entry form CSRF is nonempty");
 }
 
-function submitDevice({ realm, session }, device, fields, query = {}) {
-  return session.post(withQuery(realm.oauthUrl + "/device/user", query), {
-    form: { user_code: device.userCode, ...fields },
-  });
+function submitDevice({ session }, url, device, fields) {
+  return session.post(url, { form: { user_code: device.userCode, ...fields } });
 }
 
 async function assertDeviceThanks(response) {
@@ -290,19 +291,30 @@ async function verifyRedeemedDeviceCode(fixture, device, failures) {
 }
 
 async function cleanupDevice(fixture, device, failures) {
+  const url = fixture.realm.oauthUrl + "/device/user";
   if (device.userCode) {
     await check(failures, "Decline the remaining device code", async () => {
-      const entry = await fixture.session.get(fixture.realm.oauthUrl + "/device/user");
+      const entry = await fixture.session.get(url);
       const entryModel = readOAuthPageModel(await entry.text());
       const csrf = requireText(entryModel.csrf, "Cleanup entry form CSRF is nonempty");
-      const response = await submitDevice(fixture, device, { decision: "deny", save_consent: "off", csrf });
+      const response = await submitDevice(fixture, url, device, { decision: "deny", save_consent: "off", csrf });
       const model = readOAuthPageModel(await response.text());
       expect(model.done === true || model.errorCode === "not_found",
         "Cleanup confirms decline or an already absent user code").toBe(true);
     });
   }
 
-  if (!device.deviceCode) return;
+  if (!device.deviceCode) {
+    if (device.userCode) {
+      await check(failures, "Verify user code cleanup", async () => {
+        const csrf = await deviceEntryCsrf(fixture);
+        const response = await submitDevice(fixture, url, device, { csrf });
+        const model = await htmlModel(response, 200, "main-device");
+        expect(model.errorCode === "not_found", "Cleaned-up user code is unavailable").toBe(true);
+      });
+    }
+    return;
+  }
   const poll = await check(failures, "Verify device code cleanup", () => pollDevice(fixture, device));
   if (!poll) return;
   if (poll.status === 200) {
@@ -336,14 +348,22 @@ for (const { title, decision, save, outcome, metadata } of DEVICE_CASES) {
       try {
         await check(failures, "Check first device decision response", async () => {
           const entryCsrf = await deviceEntryCsrf(fixture);
-          const query = outcome === "pending" ? { decision: "metadata" } : {};
-          const form = await submitDevice(fixture, device, { csrf: entryCsrf }, query);
-          const csrf = await consentModel(form, fixture.client, device.userCode);
+          const entryUrl = new URL(fixture.realm.oauthUrl + "/device/user");
+          entryUrl.searchParams.set("display", "page");
+          if (outcome === "pending") entryUrl.searchParams.set("decision", "metadata");
+          const form = await submitDevice(fixture, entryUrl.href, device, { csrf: entryCsrf });
+          const { csrf, formTarget } = await consentModel(form, fixture.client, device.userCode);
+          const action = new URL(requireText(formTarget, "Device consent action is nonempty"), entryUrl);
+          expect(action.origin === entryUrl.origin && !action.username && !action.password && !action.hash,
+            "Device consent action stays on the same origin").toBe(true);
+          expect(action.pathname === entryUrl.pathname, "Device consent action stays in the fixture realm").toBe(true);
+          expect(action.search === entryUrl.search, "Device consent action preserves the entry query").toBe(true);
           if (!decision) return;
 
-          const response = await submitDevice(fixture, device, {
+          const decisionUrl = metadata ? withQuery(action.href, QUERY_METADATA) : action.href;
+          const response = await submitDevice(fixture, decisionUrl, device, {
             decision, save_consent: save, csrf: outcome === "reject" ? "invalid-consent-csrf" : csrf,
-          }, metadata ? QUERY_METADATA : {});
+          });
           if (outcome === "reject") await assertCsrfError(response);
           else await assertDeviceThanks(response);
         });

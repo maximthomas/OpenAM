@@ -33,6 +33,8 @@ const BASIC_CHALLENGE = 'Basic realm="/"';
 
 const IDENTITY_ERROR = "JWT 'iss' and 'sub' claims must be equal to the client_id";
 
+const SIGNATURE_ERROR = "JWT is not valid";
+
 function withClient(ignoreHTTPSErrors, options, run) {
   return withIntrospectionClient({
     ignoreHTTPSErrors,
@@ -57,6 +59,13 @@ async function discoverIntrospection(fixture) {
   expect(metadata?.introspection_endpoint === fixture.oauthUrl + "/introspect",
     "Discovery advertises the introspection endpoint").toBe(true);
   return metadata;
+}
+
+function corruptSignature(form) {
+  const [header, claims, encodedSignature] = form.client_assertion.split(".");
+  const signature = Buffer.from(encodedSignature, "base64url");
+  signature[0] ^= 1;
+  return { ...form, client_assertion: `${header}.${claims}.${signature.toString("base64url")}` };
 }
 
 function post(request, endpoint, form, headers) {
@@ -231,5 +240,37 @@ test("revokes with an RS256 assertion for a different endpoint and rejects misma
     // S11b will decide the target behavior when moving revocation off Restlet.
     const valid = await post(fixture.request, endpoint, { ...form, ...fixture.clientAssertionForm(audience) });
     await expectRevoked(valid, fixture, control, "Revocation with an RS256 introspection audience");
+  });
+});
+
+test("introspects with HS256 and rejects an invalid signature", async ({ ignoreHTTPSErrors }) => {
+  await withClient(ignoreHTTPSErrors, jwtClient("HS256"), async (fixture) => {
+    const { introspection_endpoint: endpoint } = await discoverIntrospection(fixture);
+    const form = { token: fixture.accessToken, token_type_hint: ACCESS_TOKEN };
+    const valid = await post(fixture.request, endpoint, { ...form, ...fixture.clientAssertionForm(endpoint) });
+    const operation = "Introspection with an HS256 assertion";
+    expectActive(await endpointBody(valid, 200, operation), fixture, operation);
+
+    const invalid = await post(fixture.request, endpoint, {
+      ...form, ...corruptSignature(fixture.clientAssertionForm(endpoint)),
+    });
+    await expectRejected(invalid, 400, SIGNATURE_ERROR, "Introspection with an invalid HS256 signature");
+  });
+});
+
+test("revokes with HS256 and preserves the token after an invalid signature", async ({ ignoreHTTPSErrors }) => {
+  await withClient(ignoreHTTPSErrors, { ...jwtClient("HS256"), allowInactiveBeforeCleanup: true }, async (fixture) => {
+    const control = await prepareRevocation(fixture);
+    const endpoint = fixture.oauthUrl + "/token/revoke";
+    const form = { token: fixture.accessToken };
+
+    const invalid = await post(fixture.request, endpoint, {
+      ...form, ...corruptSignature(fixture.clientAssertionForm(endpoint)),
+    });
+    await expectRejected(invalid, 400, SIGNATURE_ERROR, "Revocation with an invalid HS256 signature");
+    await expectActiveViaBasic(fixture, fixture.accessToken, "Target after an invalid HS256 signature");
+
+    const valid = await post(fixture.request, endpoint, { ...form, ...fixture.clientAssertionForm(endpoint) });
+    await expectRevoked(valid, fixture, control, "Revocation with an HS256 assertion");
   });
 });

@@ -1075,6 +1075,90 @@ function createClientAssertion(clientId, secret, algorithm) {
   return { registration, form };
 }
 
+function rootAdministrator(admin) {
+  let token;
+
+  async function authenticate() {
+    await runClientSetup(admin, "Authenticate administrator", async (safeRequest) => {
+      const authenticated = await getAdminToken(safeRequest);
+      if (!nonemptyString(authenticated)) throw new Error("Administrator session is missing");
+      token = authenticated;
+    });
+    if (!(await sessionActive())) throw new Error("Administrator session is inactive");
+    return token;
+  }
+
+  function sessionRequest(action) {
+    // Target the captured session explicitly because OpenAM prefers the SSO cookie to the named header.
+    return admin.post(OPENAM_BASE + "/json/sessions/?_action=" + action, {
+      headers: {
+        Cookie: `iPlanetDirectoryPro=${token}`, iPlanetDirectoryPro: token,
+        "Content-Type": "application/json", "Accept-API-Version": "resource=1.2,protocol=1.0",
+      },
+      data: {},
+    });
+  }
+
+  async function sessionActive() {
+    let response = await sessionRequest("validate").catch(() => undefined);
+    if (isTransientFailure(response)) response = await sessionRequest("validate");
+    requireStatus(response, 200, "Validate fixture administrator session");
+    requireJsonMediaType(response, "Validate fixture administrator session");
+    const info = await fixtureJson(response, "Validate fixture administrator session");
+    if (info?.valid === false) return false;
+    if (info?.valid !== true) throw new Error("Invalid administrator session validation result");
+    if (info.uid !== ADMIN_USER || info.realm !== "/") {
+      token = undefined;
+      throw new Error("Foreign administrator session was preserved");
+    }
+    return true;
+  }
+
+  async function logout() {
+    if (!token || !(await sessionActive())) return;
+    for (let retry = 0; retry < 2; retry++) {
+      const response = await sessionRequest("logout").catch(() => undefined);
+      const active = await sessionActive();
+      if (response && !response.ok() && !isTransientFailure(response)) {
+        throw new Error("Logout returned HTTP " + response.status());
+      }
+      if (!active) return;
+      if (!isTransientFailure(response)) break;
+    }
+    throw new Error("Administrator session remains active after logout");
+  }
+
+  return { authenticate, logout };
+}
+
+export async function ensureRootOAuth2Provider({ ignoreHTTPSErrors }) {
+  const admin = unreportedRequest.newContext({ ignoreHTTPSErrors, maxRedirects: 0 });
+  const administrator = rootAdministrator(admin);
+  const failures = [];
+  let primaryError;
+  try {
+    const adminToken = await administrator.authenticate();
+    await runClientSetup(admin, "Ensure root OAuth2 provider", (safeRequest) => ensureOAuth2Provider(adminToken, safeRequest));
+  } catch (error) {
+    primaryError = error;
+    throw error;
+  } finally {
+    try {
+      await administrator.logout();
+    } catch (error) {
+      failures.push("Logout fixture administrator: " + error.message);
+    }
+    try {
+      await admin.dispose();
+    } catch (error) {
+      failures.push("Dispose administrator request context: " + error.message);
+    }
+    if (failures.length) {
+      throw new Error("OAuth2 provider fixture cleanup failed:\n" + failures.join("\n"), { cause: primaryError });
+    }
+  }
+}
+
 /** Own one introspection client and any tokens issued during the test. */
 export async function withIntrospectionClient({
   ignoreHTTPSErrors,
@@ -1084,6 +1168,7 @@ export async function withIntrospectionClient({
   prefix = "s7a",
   additionalGrantTypes = [],
   allowInactiveBeforeCleanup = false,
+  cleanupWithBasicRevocation = false,
   realm,
   resourceOwner = { username: USERNAME, password: PASSWORD },
   clientData = {},
@@ -1107,7 +1192,7 @@ export async function withIntrospectionClient({
   const grantTypes = [grantType ?? "client_credentials", ...additionalGrantTypes];
   const issuedTokens = { refresh_token: new Set(), access_token: new Set() };
   let issuanceCount = 0;
-  let admin, oauth, headers, rootAdminToken;
+  let admin, oauth, headers, administrator;
   let attemptedWrite = false;
   let confirmedOwnership = false;
   let absentBeforeWriteCleanup = false, deletionVerified = false;
@@ -1260,7 +1345,9 @@ export async function withIntrospectionClient({
     for (let retry = 0; retry < 2; retry++) {
       let response, revocationError;
       try {
-        response = await postRevocation(token);
+        response = cleanupWithBasicRevocation
+          ? await oauth.post(oauthUrl + "/token/revoke", { headers: credentials, form: { token } })
+          : await postRevocation(token);
         requireStatus(response, 200, "Revoke token");
         requireJsonMediaType(response, "Revoke token");
         const body = await fixtureJson(response, "Revoke token");
@@ -1280,56 +1367,11 @@ export async function withIntrospectionClient({
     }
   }
 
-  function rootSessionRequest(action) {
-    // Target the captured session explicitly because OpenAM prefers the SSO cookie to the named header.
-    return admin.post(OPENAM_BASE + "/json/sessions/?_action=" + action, {
-      headers: {
-        Cookie: `iPlanetDirectoryPro=${rootAdminToken}`, iPlanetDirectoryPro: rootAdminToken,
-        "Content-Type": "application/json", "Accept-API-Version": "resource=1.2,protocol=1.0",
-      },
-      data: {},
-    });
-  }
-
-  async function rootSessionActive() {
-    let response = await rootSessionRequest("validate").catch(() => undefined);
-    if (isTransientFailure(response)) response = await rootSessionRequest("validate");
-    requireStatus(response, 200, "Validate fixture administrator session");
-    requireJsonMediaType(response, "Validate fixture administrator session");
-    const info = await fixtureJson(response, "Validate fixture administrator session");
-    if (info?.valid === false) return false;
-    if (info?.valid !== true) throw new Error("Invalid administrator session validation result");
-    if (info.uid !== ADMIN_USER || info.realm !== "/") {
-      rootAdminToken = undefined;
-      throw new Error("Foreign administrator session was preserved");
-    }
-    return true;
-  }
-
-  async function logoutRootAdministrator() {
-    if (!(await rootSessionActive())) return;
-    for (let retry = 0; retry < 2; retry++) {
-      const response = await rootSessionRequest("logout").catch(() => undefined);
-      const active = await rootSessionActive();
-      if (response && !response.ok() && !isTransientFailure(response)) {
-        throw new Error("Logout returned HTTP " + response.status());
-      }
-      if (!active) return;
-      if (!isTransientFailure(response)) break;
-    }
-    throw new Error("Administrator session remains active after logout");
-  }
-
   try {
     admin = unreportedRequest.newContext(options);
     oauth = unreportedRequest.newContext(options);
-    const adminToken = realm ? realm.getAdminToken() : await runClientSetup(admin, "Authenticate administrator", async (safeRequest) => {
-      const token = await getAdminToken(safeRequest);
-      if (!nonemptyString(token)) throw new Error("Administrator session is missing");
-      rootAdminToken = token;
-      return token;
-    });
-    if (rootAdminToken && !(await rootSessionActive())) throw new Error("Administrator session is inactive");
+    if (!realm) administrator = rootAdministrator(admin);
+    const adminToken = realm ? realm.getAdminToken() : await administrator.authenticate();
     headers = adminHeaders(adminToken, AGENT_VERSION);
     const provider = await runClientSetup(admin, realm ? "Read realm OAuth2 provider" : "Ensure root OAuth2 provider",
       (safeRequest) => realm
@@ -1402,7 +1444,7 @@ export async function withIntrospectionClient({
         break;
       }
     }
-    if (rootAdminToken) await attempt("Logout fixture administrator", logoutRootAdministrator);
+    if (administrator) await attempt("Logout fixture administrator", administrator.logout);
     if (oauth) await attempt("Dispose OAuth2 request context", () => oauth.dispose());
     if (admin) await attempt("Dispose administrator request context", () => admin.dispose());
     if (realm && attemptedWrite && failures.length === 0 && (absentBeforeWriteCleanup || deletionVerified)) {

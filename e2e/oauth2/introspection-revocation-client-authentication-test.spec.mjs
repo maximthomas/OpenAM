@@ -17,7 +17,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import {
-  SCOPE, basicAuth, isInactiveIntrospection, unreportedRequest, withIntrospectionClient,
+  SCOPE, basicAuth, ensureRootOAuth2Provider, isInactiveIntrospection, unreportedRequest, withIntrospectionClient,
 } from "../common/oauth2-fixtures.mjs";
 import { OPENAM_BASE } from "../common/openam-commons.mjs";
 
@@ -40,6 +40,7 @@ function withClient(ignoreHTTPSErrors, options, run) {
     ignoreHTTPSErrors,
     prefix: "s7-pr06",
     grantType: "client_credentials",
+    cleanupWithBasicRevocation: true,
     ...options,
   }, run);
 }
@@ -70,6 +71,21 @@ function corruptSignature(form) {
 
 function post(request, endpoint, form, headers) {
   return request.post(endpoint, { form, headers, maxRedirects: 0 });
+}
+
+async function postWithoutCredentials(ignoreHTTPSErrors, endpoint, token) {
+  const request = unreportedRequest.newContext({ ignoreHTTPSErrors });
+  try {
+    return await post(request, endpoint, { token });
+  } finally {
+    await request.dispose();
+  }
+}
+
+async function isMissingRootProvider(response) {
+  if (response.status() !== 404) return false;
+  const body = await response.json().catch(() => undefined);
+  return body?.error === "not_found" && body.error_description === "No OpenID Connect provider for realm /";
 }
 
 function expectJson(response, status, operation) {
@@ -156,6 +172,10 @@ test("revokes with form credentials and preserves the token after rejected authe
     const form = { token: fixture.accessToken };
     const credentials = fixture.clientSecretPost();
 
+    const anonymous = await postWithoutCredentials(ignoreHTTPSErrors, endpoint, fixture.accessToken);
+    await expectRejected(anonymous, 400, AUTHENTICATION_ERROR, "Revocation without credentials for an active token");
+    await expectActiveViaBasic(fixture, fixture.accessToken, "Target after missing credentials");
+
     const invalidForm = await post(fixture.request, endpoint, {
       ...form, ...credentials, client_secret: "invalid-secret",
     });
@@ -182,13 +202,15 @@ for (const [endpoint, operation] of [
   ["/token/revoke", "revocation"],
 ]) {
   test(`rejects ${operation} without client credentials`, async ({ ignoreHTTPSErrors }) => {
-    const request = unreportedRequest.newContext({ ignoreHTTPSErrors });
-    try {
-      const response = await post(request, OPENAM_BASE + "/oauth2" + endpoint, { token: randomUUID() });
-      await expectRejected(response, 400, AUTHENTICATION_ERROR, `Anonymous ${operation}`);
-    } finally {
-      await request.dispose();
+    const url = OPENAM_BASE + "/oauth2" + endpoint;
+    const token = randomUUID();
+    let response = await postWithoutCredentials(ignoreHTTPSErrors, url, token);
+    // Restlet introspection resolves the provider before authenticating the client.
+    if (endpoint === "/introspect" && await isMissingRootProvider(response)) {
+      await ensureRootOAuth2Provider({ ignoreHTTPSErrors });
+      response = await postWithoutCredentials(ignoreHTTPSErrors, url, token);
     }
+    await expectRejected(response, 400, AUTHENTICATION_ERROR, `Anonymous ${operation}`);
   });
 }
 

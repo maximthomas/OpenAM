@@ -31,6 +31,8 @@ const FORM_CLIENT = {
 const AUTHENTICATION_ERROR = "Client authentication failed";
 const BASIC_CHALLENGE = 'Basic realm="/"';
 
+const IDENTITY_ERROR = "JWT 'iss' and 'sub' claims must be equal to the client_id";
+
 function withClient(ignoreHTTPSErrors, options, run) {
   return withIntrospectionClient({
     ignoreHTTPSErrors,
@@ -38,6 +40,23 @@ function withClient(ignoreHTTPSErrors, options, run) {
     grantType: "client_credentials",
     ...options,
   }, run);
+}
+
+function jwtClient(clientAssertionAlgorithm) {
+  return {
+    tokenEndpointAuthMethod: "private_key_jwt",
+    clientAssertionAlgorithm,
+    allowedScopes: [SCOPE],
+  };
+}
+
+async function discoverIntrospection(fixture) {
+  const response = await fixture.request.get(fixture.oauthUrl + "/.well-known/openid-configuration");
+  expectJson(response, 200, "OpenID Connect discovery");
+  const metadata = await response.json();
+  expect(metadata?.introspection_endpoint === fixture.oauthUrl + "/introspect",
+    "Discovery advertises the introspection endpoint").toBe(true);
+  return metadata;
 }
 
 function post(request, endpoint, form, headers) {
@@ -163,3 +182,54 @@ for (const [endpoint, operation] of [
     }
   });
 }
+
+test("requires the introspection audience and matching client assertion identities", async ({ ignoreHTTPSErrors }) => {
+  await withClient(ignoreHTTPSErrors, jwtClient("RS256"), async (fixture) => {
+    const { introspection_endpoint: endpoint, token_endpoint: tokenEndpoint } = await discoverIntrospection(fixture);
+    expect(tokenEndpoint === fixture.oauthUrl + "/access_token", "Discovery advertises the token endpoint").toBe(true);
+
+    const form = { token: fixture.accessToken, token_type_hint: ACCESS_TOKEN };
+    const valid = await post(fixture.request, endpoint, { ...form, ...fixture.clientAssertionForm(endpoint) });
+    const operation = "Introspection with an RS256 assertion";
+    expectActive(await endpointBody(valid, 200, operation), fixture, operation);
+
+    const wrongAudience = await post(fixture.request, endpoint, {
+      ...form, ...fixture.clientAssertionForm(tokenEndpoint),
+    });
+    await expectRejected(
+      wrongAudience, 400, "Audience validation failed",
+      "Introspection with the token endpoint audience",
+    );
+
+    const mismatched = await post(fixture.request, endpoint, {
+      ...form, ...fixture.clientAssertionForm(endpoint, { issuer: fixture.id + "-issuer" }),
+    });
+    await expectRejected(
+      mismatched, 400, IDENTITY_ERROR,
+      "Introspection with mismatched assertion identities",
+    );
+  });
+});
+
+test("revokes with an RS256 assertion for a different endpoint and rejects mismatched identities", async ({ ignoreHTTPSErrors }) => {
+  await withClient(ignoreHTTPSErrors, { ...jwtClient("RS256"), allowInactiveBeforeCleanup: true }, async (fixture) => {
+    const control = await prepareRevocation(fixture);
+    const endpoint = fixture.oauthUrl + "/token/revoke";
+    const audience = fixture.oauthUrl + "/introspect";
+    const form = { token: fixture.accessToken };
+
+    const mismatched = await post(fixture.request, endpoint, {
+      ...form, ...fixture.clientAssertionForm(audience, { issuer: fixture.id + "-issuer" }),
+    });
+    await expectRejected(
+      mismatched, 400, IDENTITY_ERROR,
+      "Revocation with mismatched assertion identities",
+    );
+    await expectActiveViaBasic(fixture, fixture.accessToken, "Target after mismatched assertion identities");
+
+    // Restlet passes null for the revocation audience, so endpoint audience matching is skipped.
+    // S11b will decide the target behavior when moving revocation off Restlet.
+    const valid = await post(fixture.request, endpoint, { ...form, ...fixture.clientAssertionForm(audience) });
+    await expectRevoked(valid, fixture, control, "Revocation with an RS256 introspection audience");
+  });
+});

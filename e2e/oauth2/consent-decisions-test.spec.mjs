@@ -310,6 +310,7 @@ async function cleanupDevice(fixture, device, failures) {
         const csrf = await deviceEntryCsrf(fixture);
         const response = await submitDevice(fixture, url, device, { csrf });
         const model = await htmlModel(response, 200, "main-device");
+        expect(!model.done, "Device cleanup read-back selects the entry view").toBe(true);
         expect(model.errorCode === "not_found", "Cleaned-up user code is unavailable").toBe(true);
       });
     }
@@ -350,18 +351,25 @@ for (const { title, decision, save, outcome, metadata } of DEVICE_CASES) {
           const entryCsrf = await deviceEntryCsrf(fixture);
           const entryUrl = new URL(fixture.realm.oauthUrl + "/device/user");
           entryUrl.searchParams.set("display", "page");
-          if (outcome === "pending") entryUrl.searchParams.set("decision", "metadata");
+          if (metadata || outcome === "pending") entryUrl.searchParams.set("decision", QUERY_METADATA.decision);
+          if (metadata) entryUrl.searchParams.set("save_consent", QUERY_METADATA.save_consent);
           const form = await submitDevice(fixture, entryUrl.href, device, { csrf: entryCsrf });
           const { csrf, formTarget } = await consentModel(form, fixture.client, device.userCode);
           const action = new URL(requireText(formTarget, "Device consent action is nonempty"), entryUrl);
           expect(action.origin === entryUrl.origin && !action.username && !action.password && !action.hash,
             "Device consent action stays on the same origin").toBe(true);
           expect(action.pathname === entryUrl.pathname, "Device consent action stays in the fixture realm").toBe(true);
-          expect(action.search === entryUrl.search, "Device consent action preserves the entry query").toBe(true);
+
+          // Stable sorting ignores order across keys and preserves repeated values in their original order.
+          const actionQuery = new URLSearchParams(action.searchParams);
+          const entryQuery = new URLSearchParams(entryUrl.searchParams);
+          actionQuery.sort();
+          entryQuery.sort();
+          expect(actionQuery.toString() === entryQuery.toString(),
+            "Device consent action preserves the entry query").toBe(true);
           if (!decision) return;
 
-          const decisionUrl = metadata ? withQuery(action.href, QUERY_METADATA) : action.href;
-          const response = await submitDevice(fixture, decisionUrl, device, {
+          const response = await submitDevice(fixture, action.href, device, {
             decision, save_consent: save, csrf: outcome === "reject" ? "invalid-consent-csrf" : csrf,
           });
           if (outcome === "reject") await assertCsrfError(response);

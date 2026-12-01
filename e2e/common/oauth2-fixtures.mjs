@@ -754,6 +754,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
   const admin = unreportedRequest.newContext(options);
   const adminSession = { username: ADMIN_USER, realm: "/" };
   const sessions = [], users = [], failures = [], pendingClients = new Set();
+  const userCleanupBlockers = new Map();
   const bootstrapName = "s7j1-bootstrap-" + randomUUID();
   let bootstrapAttempted = false, bootstrapId, bootstrapConfirmed = false, clientAttempted = false;
   let configHeaders, userHeaders, primaryError, bootstrapped = false;
@@ -940,6 +941,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     getAdminToken() { return adminSession.token; },
     trackClient(id) { clientAttempted = true; pendingClients.add(id); },
     releaseClient(id) { pendingClients.delete(id); },
+    retainAuthorizationCodeOwner(username) { userCleanupBlockers.set(username, "authorization-code cleanup"); },
     endpoint(spelling, path, params = new URLSearchParams()) {
       const prefixes = {
         nested: oauthUrl,
@@ -1092,16 +1094,16 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     primaryError = error;
     throw error;
   } finally {
-    const blockedUsers = new Set();
     for (const session of sessions) {
-      if (!(await closeSession(session))) blockedUsers.add(session.username);
+      if (!(await closeSession(session))) userCleanupBlockers.set(session.username, "session logout");
       try { await session.context?.dispose(); } catch { failures.push("Dispose resource owner context failed"); }
     }
     let usersGone = true;
     for (const record of users.reverse()) {
-      if (blockedUsers.has(record.username)) {
+      const blocker = userCleanupBlockers.get(record.username);
+      if (blocker) {
         usersGone = false;
-        failures.push("Retained resource owner because session logout was not verified");
+        failures.push("Retained resource owner because " + blocker + " was not verified");
       } else {
         usersGone = (await remove(record)) && usersGone;
       }
@@ -1587,6 +1589,7 @@ export async function withIntrospectionClient({
     throw error;
   } finally {
     const codesRemoved = !authorizationAttempted || await cleanupAuthorizationCodes();
+    if (!codesRemoved) realm?.retainAuthorizationCodeOwner(resourceOwner.username);
     if (attemptedWrite && await confirmClientOwnership()) {
       for (const [type, tokens] of Object.entries(issuedTokens)) {
         for (const token of tokens) await checkTokenBeforeRevocation(token, type);

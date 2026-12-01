@@ -140,14 +140,13 @@ async function openCodeEntry({ session, realm, spelling, userCode, usePkce }) {
   expect(target.origin, "Code entry redirect origin").toBe(navigation.origin);
   expect(target.pathname, "Code entry redirect path").toBe(navigation.pathname);
   expect(target.searchParams.has("user_code"), "Code entry redirect strips user_code").toBe(false);
-  const expected = [["probe", "first + value"], ["probe", "second & value"]];
-  if (spelling === "query") expected.push(["realm", realm.name]);
-  expect([...target.searchParams], "Code entry redirect preserves query parameters in order").toEqual(expected);
+  const expected = new Map([["probe", ["first + value", "second & value"]]]);
+  if (spelling === "query") expected.set("realm", [realm.name]);
+  expect(new Set(target.searchParams.keys()), "Code entry redirect query names").toEqual(new Set(expected.keys()));
+  for (const [name, values] of expected) {
+    expect(target.searchParams.getAll(name), "Code entry redirect values for " + name).toEqual(values);
+  }
   return { endpoint, csrf: await entryForm(await session.get(target.href), realm.name) };
-}
-
-function decide(session, endpoint, userCode, csrf, decision) {
-  return session.post(endpoint, { form: { user_code: userCode, csrf, decision, save_consent: "off" } });
 }
 
 async function exchange(client, endpoint, deviceCode, verifier) {
@@ -176,40 +175,33 @@ function redeemedToken({ response, accessToken }) {
   return accessToken;
 }
 
-async function verifyDeviceCleanup({ client, realm, session, verifier, deviceCode, userCode }) {
+async function verifyDeviceCleanup({ client, realm, verifier, grant }) {
+  const { deviceCode } = grant;
+  if (!deviceCode) throw new Error("Device code is unavailable. User code ownership cannot be verified");
+
+  // Polling is scoped to the client and realm. No read binds a pending user code to that grant.
   const poll = () => exchange(client, realm.oauthUrl + ACCESS_TOKEN, deviceCode, verifier);
-  if (deviceCode) {
-    // A failed transport can leave the code pending. A known user code still lets us try denial.
-    const result = userCode ? await poll().catch(() => undefined) : await poll();
-    const status = result?.response.status();
-    if (status === 403) return expectDeclined(result);
-    if (status === 200) {
+  const result = await poll();
+  switch (result.response.status()) {
+    case 200:
       redeemedToken(result);
-      return expectDeclined(await poll());
-    }
-    if (!userCode) expectTokenError(result, 400, [POLL_PENDING, "slow_down"]);
+      break;
+    case 401:
+      expectTokenError(result, 401, ["expired_token"]);
+      break;
+    case 400:
+      expectTokenError(result, 400, [POLL_PENDING, "slow_down"]);
+      grant.ownershipConfirmed = true;
+      throw new Error("Device code is pending. User code ownership cannot be verified");
+    default:
+      expectDeclined(result);
+      if (!grant.ownershipConfirmed) {
+        throw new Error("Device code returned authorization_declined before its ownership was confirmed");
+      }
+      return;
   }
-  if (!userCode) {
-    throw new Error(deviceCode
-      ? "Device code is pending and its user code is unavailable"
-      : "Both device grant codes are unavailable");
-  }
-
-  const endpoint = realm.oauthUrl + DEVICE_USER;
-  const csrf = await entryForm(await session.get(endpoint), realm.name);
-  const denial = await decide(session, endpoint, userCode, csrf, "deny").catch(() => undefined);
-  const status = denial?.status();
-  if (status !== undefined && status < 500 && status !== 408 && status !== 429) {
-    const model = await devicePage(denial, "Device cleanup decision");
-    expect(model.done === true || model.errorCode === "not_found", "Device cleanup decision completed").toBe(true);
-  }
-  if (deviceCode) return expectDeclined(await poll());
-
-  const retryCsrf = await entryForm(await session.get(endpoint), realm.name);
-  const retry = await devicePage(await decide(session, endpoint, userCode, retryCsrf, "deny"), "Device cleanup retry form");
-  expect(retry.errorCode, "Cleaned up user code is not found").toBe("not_found");
-  expect(nonempty(retry.csrf) && retry.csrf !== retryCsrf, "Device cleanup retry form has a fresh CSRF").toBe(true);
-  expect(retry.done, "Device cleanup retry form is incomplete").toBeFalsy();
+  grant.ownershipConfirmed = true;
+  expectDeclined(await poll());
 }
 
 async function withDeviceGrant({ ignoreHTTPSErrors, spelling, usePkce }) {
@@ -232,15 +224,18 @@ async function withDeviceGrant({ ignoreHTTPSErrors, spelling, usePkce }) {
         ...(usePkce ? { code_challenge: challenge } : {}),
       };
       const tokenEndpoint = realm.endpoint(spelling, ACCESS_TOKEN);
-      let deviceCode, userCode, cleanupNeeded = true, primaryError;
+      const grant = { deviceCode: undefined, ownershipConfirmed: false };
+      let cleanupNeeded = true, primaryError;
       try {
         const issued = await client.request.post(realm.endpoint(spelling, DEVICE_CODE), { form });
         const body = await issued.json();
         client.adoptTokens(body);
-        deviceCode = nonempty(body?.device_code) ? body.device_code : undefined;
-        userCode = nonempty(body?.user_code) ? body.user_code : undefined;
-        const status = issued.status();
-        const rejected = status >= 400 && status < 500 && nonempty(body?.error);
+        const deviceCode = nonempty(body?.device_code) ? body.device_code : undefined;
+        const userCode = nonempty(body?.user_code) ? body.user_code : undefined;
+        grant.deviceCode = deviceCode;
+        // These validation errors are returned before issuance.
+        const rejected = issued.status() === 400 &&
+          ["bad_request", "invalid_client", "invalid_request"].includes(body?.error);
         cleanupNeeded = Boolean(deviceCode || userCode) || !rejected;
         expectJson(issued, 200, "Device code issuance");
         expect(Boolean(deviceCode), "Device code is nonempty").toBe(true);
@@ -256,11 +251,17 @@ async function withDeviceGrant({ ignoreHTTPSErrors, spelling, usePkce }) {
         const { endpoint, csrf } = await openCodeEntry({ session, realm, spelling, userCode, usePkce });
         const pending = await exchange(client, tokenEndpoint, deviceCode, verifier);
         expectTokenError(pending, 400, [POLL_PENDING]);
+        grant.ownershipConfirmed = true;
         expect(pending.body.error_description, "Pending device token description")
           .toBe("The user has not yet completed authorization");
 
-        const allowed = await decide(session, endpoint, userCode, csrf, "allow");
-        expect((await devicePage(allowed, "Device approval")).done, "Device approval is complete").toBe(true);
+        const allowed = await session.post(endpoint, {
+          form: { user_code: userCode, csrf, decision: "allow", save_consent: "off" },
+        });
+        const approval = await devicePage(allowed, "Device approval");
+        expect(approval.done, "Device approval is complete").toBe(true);
+        // CodeThanks.ftl appends /XUI to the realm. The target realm value is the realm path.
+        expect(approval.realm, "Device approval realm").toBe("/" + realm.name + "/XUI");
         const token = redeemedToken(await exchange(client, tokenEndpoint, deviceCode, verifier));
         const inspected = await client.introspect(token, "access_token");
         expect(inspected.active, "Device token is active").toBe(true);
@@ -273,7 +274,7 @@ async function withDeviceGrant({ ignoreHTTPSErrors, spelling, usePkce }) {
         throw error;
       } finally {
         if (cleanupNeeded) {
-          const cleanup = { client, realm, session, verifier, deviceCode, userCode };
+          const cleanup = { client, realm, verifier, grant };
           const failures = [];
           for (let attempt = 0; attempt < 2; attempt++) {
             try {

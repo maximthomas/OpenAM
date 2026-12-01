@@ -668,6 +668,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
   const admin = unreportedRequest.newContext(options);
   const adminSession = { username: ADMIN_USER, realm: "/" };
   const sessions = [], users = [], failures = [], pendingClients = new Set();
+  const retainedUsers = new Set();
   const bootstrapName = "s7j1-bootstrap-" + randomUUID();
   let bootstrapAttempted = false, bootstrapId, bootstrapConfirmed = false, clientAttempted = false;
   let configHeaders, userHeaders, primaryError, bootstrapped = false;
@@ -854,6 +855,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     getAdminToken() { return adminSession.token; },
     trackClient(id) { clientAttempted = true; pendingClients.add(id); },
     releaseClient(id) { pendingClients.delete(id); },
+    retainUser(username) { retainedUsers.add(username); },
     endpoint(spelling, path, params = new URLSearchParams()) {
       const prefixes = {
         nested: oauthUrl,
@@ -1016,6 +1018,9 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
       if (blockedUsers.has(record.username)) {
         usersGone = false;
         failures.push("Retained resource owner because session logout was not verified");
+      } else if (retainedUsers.has(record.username)) {
+        usersGone = false;
+        failures.push("Retained resource owner " + record.username + " for dependent cleanup");
       } else {
         usersGone = (await remove(record)) && usersGone;
       }
@@ -1194,6 +1199,7 @@ export async function withIntrospectionClient({
   let issuanceCount = 0;
   let admin, oauth, headers, administrator;
   let attemptedWrite = false;
+  let retainedForCleanup = false;
   let confirmedOwnership = false;
   let absentBeforeWriteCleanup = false, deletionVerified = false;
   let primaryError;
@@ -1204,6 +1210,11 @@ export async function withIntrospectionClient({
     } catch (error) {
       failures.push(operation + ": " + error.message);
     }
+  }
+
+  function retainForCleanup() {
+    retainedForCleanup = true;
+    realm?.retainUser(resourceOwner.username);
   }
 
   function adoptTokens(body) {
@@ -1410,7 +1421,7 @@ export async function withIntrospectionClient({
     const { accessToken, refreshToken } = grantType ? await issueTokens(grantType) : {};
     await run({
       id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
-      request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost,
+      request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost, retainForCleanup,
       clientAssertionForm: assertion?.form,
     });
   } catch (error) {
@@ -1429,7 +1440,7 @@ export async function withIntrospectionClient({
         }
       }
       if (!tokensInactive) failures.push("Retained OAuth2 client because token cleanup was not verified");
-      for (let retry = 0; tokensInactive && retry < 2; retry++) {
+      for (let retry = 0; tokensInactive && !retainedForCleanup && retry < 2; retry++) {
         const response = await admin.delete(url, { headers }).catch(() => undefined);
         const state = await readClientState();
         if (state.absent) {
@@ -1444,6 +1455,7 @@ export async function withIntrospectionClient({
         break;
       }
     }
+    if (retainedForCleanup) failures.push("Retained OAuth2 client " + id + " for dependent cleanup");
     if (administrator) await attempt("Logout fixture administrator", administrator.logout);
     if (oauth) await attempt("Dispose OAuth2 request context", () => oauth.dispose());
     if (admin) await attempt("Dispose administrator request context", () => admin.dispose());

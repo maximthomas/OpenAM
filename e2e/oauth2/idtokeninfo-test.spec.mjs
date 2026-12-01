@@ -35,11 +35,9 @@ async function readJson(response, operation) {
 async function issueIdToken(realm, session, client, nonce, authentication) {
   const state = randomUUID();
   const { verifier, challenge } = await pkce();
-  const authorize = await session.get(realm.oauthUrl + "/authorize", {
-    params: {
-      response_type: "code", client_id: client.id, redirect_uri: REDIRECT_URI, scope: "openid",
-      state, nonce, code_challenge: challenge, code_challenge_method: "S256",
-    },
+  const authorize = await client.authorizeCode(session, {
+    response_type: "code", client_id: client.id, redirect_uri: REDIRECT_URI, scope: "openid",
+    state, nonce, code_challenge: challenge, code_challenge_method: "S256",
   });
   expect(authorize.status(), "Authorization returns a direct code redirect").toBe(302);
   let location;
@@ -96,7 +94,7 @@ async function withIdToken({ ignoreHTTPSErrors, clientAssertionAlgorithm, authen
     const owner = await realm.createUser();
     const session = await realm.createSession(owner);
     await withIntrospectionClient({
-      ignoreHTTPSErrors, realm, prefix: "s7-pr07",
+      ignoreHTTPSErrors, realm, resourceOwner: owner, prefix: "s7-pr07",
       expectedIdTokenInfoClientAuthentication: authenticationEnabled,
       ...(clientAssertionAlgorithm && { tokenEndpointAuthMethod: "private_key_jwt", clientAssertionAlgorithm }),
       additionalGrantTypes: ["authorization_code", "refresh_token"],

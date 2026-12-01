@@ -581,8 +581,10 @@ export const unreportedRequest = {
 
 const INTROSPECTION_OAUTH2 = OPENAM_BASE + "/oauth2";
 const OAUTH2_CLIENTS = OPENAM_BASE + "/json/realms/" + REALM + "/realm-config/agents/OAuth2Client";
+const CTS_OAUTH2_TOKENS = OPENAM_BASE + "/frrest/oauth2/token";
 const CLIENT_ATTR = "com.forgerock.openam.oauth2provider.";
 const CLIENT_NAME = CLIENT_ATTR + "clientName";
+const ID_TOKEN_ALGORITHM = CLIENT_ATTR + "idTokenSignedResponseAlg";
 
 function nonemptyString(value) {
   return typeof value === "string" && value.trim().length > 0;
@@ -653,6 +655,90 @@ async function runClientSetup(request, operation, run) {
 async function fixtureJson(response, operation) {
   try { return await response.json(); }
   catch { throw new Error(operation + " returned invalid JSON"); }
+}
+
+function captureAuthorizationCodesInUrl(value, trackCode) {
+  function captureParameters(parameters) {
+    for (const code of new URLSearchParams(parameters).getAll("code")) trackCode(code);
+  }
+
+  let target;
+  try {
+    target = new URL(value, OPENAM_BASE);
+  } catch {
+    // Preserve observable codes even when the URL itself is malformed.
+    const hash = value.indexOf("#");
+    const pathAndQuery = hash === -1 ? value : value.slice(0, hash);
+    const query = pathAndQuery.indexOf("?");
+    if (query !== -1) captureParameters(pathAndQuery.slice(query));
+    if (hash !== -1) captureParameters(value.slice(hash + 1));
+    return false;
+  }
+  captureParameters(target.search);
+  captureParameters(target.hash.slice(1));
+  return true;
+}
+
+async function captureAuthorizationResponseCodes(response, trackCode) {
+  let validUrls = true;
+  for (const { name, value } of response.headersArray()) {
+    if (name.toLowerCase() === "location" && !captureAuthorizationCodesInUrl(value, trackCode)) validUrls = false;
+  }
+  const text = await response.text();
+  try {
+    const body = JSON.parse(text);
+    for (const code of [body?.code].flat()) trackCode(code);
+  } catch {
+    // The response may carry a redirect or an HTML consent form instead of JSON.
+  }
+  return { text, validUrls };
+}
+
+function ownsAuthorizationCode(record, code, { clientId, ownerName, realmPath }) {
+  return isJsonObject(record)
+    && (record._id === undefined || record._id === code)
+    && [
+      ["id", code], ["clientID", clientId], ["userName", ownerName],
+      ["realm", realmPath], ["tokenName", "access_code"],
+    ].every(([key, value]) =>
+      Array.isArray(record[key]) && record[key].length === 1 && record[key][0] === value);
+}
+
+async function readFixtureRecord(request, url, options) {
+  let response = await request.get(url, options).catch(() => undefined);
+  if (isTransientFailure(response)) {
+    response = await request.get(url, options).catch(() => { throw new Error("Ownership read failed"); });
+  }
+  return response;
+}
+
+async function eraseAuthorizationCode(admin, headers, code, owner) {
+  const url = CTS_OAUTH2_TOKENS + "/" + encodeURIComponent(code);
+  const options = { headers };
+  let current = await readFixtureRecord(admin, url, options);
+  requireStatus(current, 200, "Read returned authorization code before cleanup");
+  if (!ownsAuthorizationCode(await fixtureJson(current, "Read returned authorization code"), code, owner)) {
+    throw new Error("Returned authorization code ownership mismatch");
+  }
+
+  for (let index = 0; index < 2; index++) {
+    const deletion = await admin.delete(url, options).catch(() => undefined);
+    current = await readFixtureRecord(admin, url, options);
+    if (current.status() === 404) {
+      if (deletion && !deletion.ok() && !isTransientFailure(deletion)) {
+        throw new Error("Authorization-code deletion was rejected");
+      }
+      return true;
+    }
+    requireStatus(current, 200, "Read authorization code after cleanup");
+    if (!ownsAuthorizationCode(await fixtureJson(current, "Read authorization code after cleanup"), code, owner)) {
+      throw new Error("Authorization code changed ownership");
+    }
+    if (index === 1 || !isTransientFailure(deletion)) {
+      throw new Error("Authorization-code deletion could not be verified");
+    }
+    // A matching record is fresh evidence for the one permitted retry.
+  }
 }
 
 /** Own a child realm and any clients, users, or sessions explicitly requested by its test. */
@@ -1192,9 +1278,11 @@ export async function withIntrospectionClient({
   const failures = [];
   const grantTypes = [grantType ?? "client_credentials", ...additionalGrantTypes];
   const issuedTokens = { refresh_token: new Set(), access_token: new Set() };
+  const authorizationCodes = new Set();
   let issuanceCount = 0;
   let admin, oauth, headers, administrator;
   let attemptedWrite = false;
+  let authorizationAttempted = false;
   let confirmedOwnership = false;
   let absentBeforeWriteCleanup = false, deletionVerified = false;
   let primaryError;
@@ -1213,6 +1301,42 @@ export async function withIntrospectionClient({
     if (accessToken) issuedTokens.access_token.add(accessToken);
     if (refreshToken) issuedTokens.refresh_token.add(refreshToken);
     return { accessToken, refreshToken };
+  }
+
+  async function authorizeCode(session, params) {
+    authorizationAttempted = true;
+    const response = await session.get(oauthUrl + "/authorize", { params });
+    await captureAuthorizationResponseCodes(response, (code) => {
+      if (nonemptyString(code)) authorizationCodes.add(code);
+    });
+    return response;
+  }
+
+  async function cleanupAuthorizationCodes() {
+    const ownerName = resourceOwner.username;
+    const realmPath = realm ? "/" + realm.name : "/";
+    const owner = { clientId: id, ownerName, realmPath };
+    const tokenHeaders = { iPlanetDirectoryPro: headers.iPlanetDirectoryPro };
+    let removed = true;
+    for (const code of authorizationCodes) {
+      const erased = await attempt("Remove authorization code",
+        () => eraseAuthorizationCode(admin, tokenHeaders, code, owner));
+      if (erased !== true) removed = false;
+    }
+    // The OAuth2 token collection can only confirm absence here. Rendering a code
+    // in a nonempty result attempts to load its missing refresh token.
+    const empty = await attempt("Verify authorization-code collection empty", async () => {
+      const response = await readFixtureRecord(admin, CTS_OAUTH2_TOKENS, {
+        headers: tokenHeaders,
+        params: { _queryId: `userName=${ownerName},clientID=${id},realm=${realmPath},tokenName=access_code` },
+      });
+      requireStatus(response, 200, "Read authorization-code collection");
+      const page = await fixtureJson(response, "Read authorization-code collection");
+      if (!isCompleteCollection(page)) throw new Error("Authorization-code collection must be complete");
+      if (page.result.length) throw new Error("Authorization-code collection is not empty");
+      return true;
+    });
+    return removed && empty === true;
   }
 
   async function requestToken(type, { priorRefreshToken, authentication = { headers: credentials } } = {}) {
@@ -1426,24 +1550,43 @@ export async function withIntrospectionClient({
       if (!ownsClient(record)) throw new Error(operation + ": unexpected OAuth2 client ID or name");
       return record;
     }
+    async function verifyIdTokenSignedResponseAlgorithm(algorithm) {
+      // The realm-config read includes schema defaults. The agent identity read exposes stored attributes.
+      const operation = "Read persisted ID token algorithm";
+      const configUrl = realm?.configUrl ?? OPENAM_BASE + "/json/realms/" + REALM;
+      const response = await admin.get(configUrl + "/agents/" + encodeURIComponent(id), {
+        headers: adminHeaders(adminToken, { "Accept-API-Version": "protocol=2.1,resource=3.0" }),
+        params: { _fields: `_id,${CLIENT_NAME},${ID_TOKEN_ALGORITHM}` },
+      });
+      requireStatus(response, 200, operation);
+      requireJsonMediaType(response, operation);
+      const record = await fixtureJson(response, operation);
+      if (!ownsClient(record)) throw new Error(operation + ": unexpected OAuth2 client ID or name");
+      const stored = record[ID_TOKEN_ALGORITHM];
+      if (!Array.isArray(stored) || stored.length !== 1 || stored[0] !== algorithm) {
+        throw new Error("Registered ID token algorithm was not persisted");
+      }
+    }
+    if (Object.hasOwn(registration, ID_TOKEN_ALGORITHM)) {
+      await verifyIdTokenSignedResponseAlgorithm(registration[ID_TOKEN_ALGORITHM]);
+    }
     async function setIdTokenSignedResponseAlgorithm(algorithm) {
-      const attribute = CLIENT_ATTR + "idTokenSignedResponseAlg";
       await readOwnedClient("Verify OAuth2 client ownership before updating ID token algorithm");
-      await writeClient("Update registered ID token algorithm", { ...registration, [attribute]: algorithm });
-      const updated = await readOwnedClient("Read back registered ID token algorithm");
-      if (updated[attribute] !== algorithm) throw new Error("Registered ID token algorithm was not persisted");
+      await writeClient("Update registered ID token algorithm", { ...registration, [ID_TOKEN_ALGORITHM]: algorithm });
+      await verifyIdTokenSignedResponseAlgorithm(algorithm);
     }
 
     const { accessToken, refreshToken } = grantType ? await issueTokens(grantType) : {};
     await run({
       id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
       request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost,
-      clientAssertionForm: assertion?.form, setIdTokenSignedResponseAlgorithm,
+      clientAssertionForm: assertion?.form, setIdTokenSignedResponseAlgorithm, authorizeCode,
     });
   } catch (error) {
     primaryError = error;
     throw error;
   } finally {
+    const codesRemoved = !authorizationAttempted || await cleanupAuthorizationCodes();
     if (attemptedWrite && await confirmClientOwnership()) {
       for (const [type, tokens] of Object.entries(issuedTokens)) {
         for (const token of tokens) await checkTokenBeforeRevocation(token, type);
@@ -1456,7 +1599,8 @@ export async function withIntrospectionClient({
         }
       }
       if (!tokensInactive) failures.push("Retained OAuth2 client because token cleanup was not verified");
-      for (let retry = 0; tokensInactive && retry < 2; retry++) {
+      if (!codesRemoved) failures.push("Retained OAuth2 client because authorization-code cleanup was not verified");
+      for (let retry = 0; tokensInactive && codesRemoved && retry < 2; retry++) {
         const response = await admin.delete(url, { headers }).catch(() => undefined);
         const state = await readClientState();
         if (state.absent) {
@@ -1551,7 +1695,7 @@ export async function withAuthorizeClient({
   const providerUrl = realm?.providerUrl ?? `${OPENAM_BASE}/json/realms/${REALM}/realm-config/services/oauth-oidc`;
   const usersUrl = OPENAM_BASE + "/json/realms/root/users";
   const ownerUrl = usersUrl + "/" + ownerName;
-  const tokensUrl = OPENAM_BASE + "/frrest/oauth2/token";
+  const codeOwner = { clientId: id, ownerName, realmPath };
   let adminToken, ownerToken, ownerSession, provider, htmlContext;
   let clientAttempted = false;
   let ownerAttempted = false;
@@ -1582,18 +1726,6 @@ export async function withAuthorizeClient({
   const ownsUser = (record) =>
     record?._id === ownerName && [record.cn].flat().includes(marker);
 
-  function ownsCode(record, code) {
-    return isJsonObject(record)
-      && (record._id === undefined || record._id === code)
-      && [
-        ["id", code], ["clientID", id], ["userName", ownerName],
-        ["realm", realmPath], ["tokenName", "access_code"],
-      ].every(([key, value]) =>
-        Array.isArray(record[key])
-        && record[key].length === 1
-        && record[key][0] === value);
-  }
-
   async function attempt(label, operation) {
     try {
       return await operation();
@@ -1603,18 +1735,7 @@ export async function withAuthorizeClient({
     }
   }
 
-  async function read(url, headers) {
-    let response;
-    for (let index = 0; index < 2; index++) {
-      try {
-        response = await admin.get(url, { headers });
-      } catch {
-        if (index === 1) throw new Error("Ownership read failed");
-        continue;
-      }
-      if (!isTransientFailure(response) || index === 1) return response;
-    }
-  }
+  const read = (url, headers) => readFixtureRecord(admin, url, { headers });
 
   async function collection(url, headers, params) {
     const response = await admin.get(url, { headers, params });
@@ -1709,35 +1830,6 @@ export async function withAuthorizeClient({
     }
   }
 
-  async function eraseCode(code) {
-    const url = tokensUrl + "/" + encodeURIComponent(code);
-    let current = await read(url, tokenHeaders());
-    requireStatus(current, 200, "Read returned authorization code before cleanup");
-    check(ownsCode(await current.json(), code),
-      "Returned authorization code ownership mismatch");
-
-    for (let index = 0; index < 2; index++) {
-      let deletion;
-      try {
-        deletion = await admin.delete(url, { headers: tokenHeaders() });
-      } catch {
-        deletion = undefined;
-      }
-      current = await read(url, tokenHeaders());
-      if (current.status() === 404) {
-        check(!deletion || deletion.ok() || isTransientFailure(deletion),
-          "Authorization-code deletion was rejected");
-        return true;
-      }
-      requireStatus(current, 200, "Read authorization code after cleanup");
-      check(ownsCode(await current.json(), code),
-        "Authorization code changed ownership");
-      check(index === 0 && isTransientFailure(deletion),
-        "Authorization-code deletion could not be verified");
-      // The matching record above is fresh evidence for the one permitted retry.
-    }
-  }
-
   async function validate(token) {
     const response = await anonymous.post(
       `${OPENAM_BASE}/json/sessions/${encodeURIComponent(token)}?_action=validate`,
@@ -1825,40 +1917,8 @@ export async function withAuthorizeClient({
     if (nonemptyString(code)) codes.add(code);
   }
 
-  function captureParameters(value) {
-    for (const code of new URLSearchParams(value).getAll("code")) trackCode(code);
-  }
-
-  function captureUrl(value) {
-    let target;
-    try {
-      target = new URL(value, OPENAM_BASE);
-    } catch {
-      // Preserve observable codes even when the URL itself is malformed.
-      const hash = value.indexOf("#");
-      const pathAndQuery = hash === -1 ? value : value.slice(0, hash);
-      const query = pathAndQuery.indexOf("?");
-      if (query !== -1) captureParameters(pathAndQuery.slice(query));
-      if (hash !== -1) captureParameters(value.slice(hash + 1));
-      return false;
-    }
-    captureParameters(target.search);
-    captureParameters(target.hash.slice(1));
-    return true;
-  }
-
   async function capture(response) {
-    let validUrls = true;
-    for (const { name, value } of response.headersArray()) {
-      if (name.toLowerCase() === "location" && !captureUrl(value)) validUrls = false;
-    }
-    const text = await response.text();
-    try {
-      const body = JSON.parse(text);
-      for (const code of [body?.code].flat()) trackCode(code);
-    } catch {
-      // Non-JSON responses are inspected as HTML below.
-    }
+    let { text, validUrls } = await captureAuthorizationResponseCodes(response, trackCode);
     if (/<(?:form|input)\b/i.test(text)) {
       htmlContext ??= browser.newContext({ javaScriptEnabled: false, ignoreHTTPSErrors });
       const page = await (await htmlContext).newPage();
@@ -1879,7 +1939,7 @@ export async function withAuthorizeClient({
         documents.set(response, parsed.forms);
         parsed.codes.forEach(trackCode);
         for (const form of parsed.forms) {
-          if (form.action && !captureUrl(form.action)) validUrls = false;
+          if (form.action && !captureAuthorizationCodesInUrl(form.action, trackCode)) validUrls = false;
         }
       } finally {
         await page.close();
@@ -1969,14 +2029,14 @@ export async function withAuthorizeClient({
     if (adminToken && authorizeAttempted) {
       for (const code of codes) {
         const removed = await attempt("Remove authorization code",
-          () => eraseCode(code));
+          () => eraseAuthorizationCode(admin, tokenHeaders(), code, codeOwner));
         if (removed !== true) tokensCleared = false;
       }
       // Check the empty postcondition only after every captured code was removed.
       if (tokensCleared) {
         const empty = await attempt("Verify authorization-code collection empty",
           async () => {
-            const rows = await collection(tokensUrl, tokenHeaders(), {
+            const rows = await collection(CTS_OAUTH2_TOKENS, tokenHeaders(), {
               _queryId: `userName=${ownerName},clientID=${id},realm=${realmPath}`,
             });
             check(rows.length === 0, "Authorization-code collection is not empty");

@@ -1051,10 +1051,10 @@ function createClientAssertion(clientId, secret, algorithm) {
 
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
 
-  function form(audience) {
+  function form(audience, { issuer = clientId } = {}) {
     const now = Math.floor(Date.now() / 1000);
     const claims = {
-      iss: clientId,
+      iss: issuer,
       sub: clientId,
       // Restlet's shared-secret verifier also expects the client ID in aud.
       aud: keyPair ? [audience] : [audience, clientId],

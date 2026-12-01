@@ -72,11 +72,23 @@ async function issueIdToken(realm, session, client, nonce, authentication) {
   return idToken;
 }
 
-async function withIdToken(ignoreHTTPSErrors, run) {
+async function discoverTokenEndpoint(realm, request) {
+  const response = await request.get(realm.oauthUrl + "/.well-known/openid-configuration");
+  expect(response.status(), "Read realm OIDC discovery").toBe(200);
+  const discovery = await readJson(response, "Read realm OIDC discovery");
+  expect(discovery?.issuer === realm.oauthUrl, "Discovery advertises this realm issuer").toBe(true);
+  expect(discovery?.token_endpoint === realm.oauthUrl + "/access_token",
+    "Discovery advertises this realm token endpoint").toBe(true);
+  return discovery.token_endpoint;
+}
+
+async function withIdToken({ ignoreHTTPSErrors, clientAssertionAlgorithm, authenticationEnabled = true }, run) {
+  const advancedOIDCConfig = { storeOpsTokens: false };
+  if (!authenticationEnabled) advancedOIDCConfig.idTokenInfoClientAuthenticationEnabled = false;
   await withRealmProvider({
     ignoreHTTPSErrors,
     providerConfig: {
-      advancedOIDCConfig: { storeOpsTokens: false },
+      advancedOIDCConfig,
       coreOAuth2Config: { issueRefreshToken: true },
     },
   }, async (realm) => {
@@ -85,7 +97,8 @@ async function withIdToken(ignoreHTTPSErrors, run) {
     const session = await realm.createSession(owner);
     await withIntrospectionClient({
       ignoreHTTPSErrors, realm, prefix: "s7-pr07",
-      expectedIdTokenInfoClientAuthentication: true,
+      expectedIdTokenInfoClientAuthentication: authenticationEnabled,
+      ...(clientAssertionAlgorithm && { tokenEndpointAuthMethod: "private_key_jwt", clientAssertionAlgorithm }),
       additionalGrantTypes: ["authorization_code", "refresh_token"],
       allowedScopes: ["openid"],
       clientData: {
@@ -96,9 +109,13 @@ async function withIdToken(ignoreHTTPSErrors, run) {
       },
     }, async (client) => {
       const nonce = randomUUID();
-      const idToken = await issueIdToken(realm, session, client, nonce, { headers: client.credentials });
+      const tokenEndpoint = clientAssertionAlgorithm && await discoverTokenEndpoint(realm, client.request);
+      const authentication = tokenEndpoint
+        ? { form: client.clientAssertionForm(tokenEndpoint) }
+        : { headers: client.credentials };
+      const idToken = await issueIdToken(realm, session, client, nonce, authentication);
       await run({
-        client,
+        client, tokenEndpoint,
         async idTokenInfo({ headers, form } = {}) {
           return client.request.post(realm.oauthUrl + "/idtokeninfo", {
             headers, form: { ...form, id_token: idToken },
@@ -110,10 +127,17 @@ async function withIdToken(ignoreHTTPSErrors, run) {
   });
 }
 
+function expectCacheHeaders(response, operation) {
+  const headers = response.headers();
+  expect(headers["cache-control"] === undefined, operation + " omits Cache-Control").toBe(true);
+  expect(headers.pragma === undefined, operation + " omits Pragma").toBe(true);
+}
+
 async function expectClaims(response, claims, operation) {
   expect(response.status(), operation).toBe(200);
   expect(response.headers()["content-type"] === "application/json;charset=UTF-8",
     operation + " returns JSON with UTF-8 charset").toBe(true);
+  expectCacheHeaders(response, operation);
   const body = await readJson(response, operation);
   for (const [name, value] of Object.entries(claims)) {
     expect(isDeepStrictEqual(body?.[name], value), operation + " preserves the " + name + " claim").toBe(true);
@@ -123,13 +147,19 @@ async function expectClaims(response, claims, operation) {
 async function expectError(response, error, description, operation) {
   expect(response.status(), operation).toBe(400);
   expect(response.headers()["content-type"] === "application/json", operation + " returns JSON").toBe(true);
+  expectCacheHeaders(response, operation);
   const body = await readJson(response, operation);
   expect(isDeepStrictEqual(body, { error, error_description: description }),
     operation + " returns the expected OAuth2 error").toBe(true);
 }
 
+async function expectInvalidClient(response, operation) {
+  await expectError(response, "invalid_client", "no registered client matches audience of id_token", operation);
+  expect(response.headers()["www-authenticate"] === undefined, operation + " omits WWW-Authenticate").toBe(true);
+}
+
 test("accepts a mixed-case registered ID token algorithm", async ({ ignoreHTTPSErrors }) => {
-  await withIdToken(ignoreHTTPSErrors, async ({ client, idTokenInfo, claims }) => {
+  await withIdToken({ ignoreHTTPSErrors }, async ({ client, idTokenInfo, claims }) => {
     const auth = { headers: client.credentials };
     await expectClaims(await idTokenInfo(auth), claims, "Validate ID token with HS256 registration");
 
@@ -143,7 +173,7 @@ test("accepts a mixed-case registered ID token algorithm", async ({ ignoreHTTPSE
 });
 
 test("rejects an unsupported registered ID token algorithm", async ({ ignoreHTTPSErrors }) => {
-  await withIdToken(ignoreHTTPSErrors, async ({ client, idTokenInfo, claims }) => {
+  await withIdToken({ ignoreHTTPSErrors }, async ({ client, idTokenInfo, claims }) => {
     const auth = { headers: client.credentials };
     await expectClaims(await idTokenInfo(auth), claims, "Validate ID token with HS256 registration");
 
@@ -154,12 +184,57 @@ test("rejects an unsupported registered ID token algorithm", async ({ ignoreHTTP
 });
 
 test("rejects an ID token after its registered algorithm changes", async ({ ignoreHTTPSErrors }) => {
-  await withIdToken(ignoreHTTPSErrors, async ({ client, idTokenInfo, claims }) => {
+  await withIdToken({ ignoreHTTPSErrors }, async ({ client, idTokenInfo, claims }) => {
     const auth = { headers: client.credentials };
     await expectClaims(await idTokenInfo(auth), claims, "Validate ID token with HS256 registration");
 
     await client.setIdTokenSignedResponseAlgorithm("HS384");
     await expectError(await idTokenInfo(auth), "bad_request", "invalid id_token",
       "Reject ID token with mismatched registration");
+  });
+});
+
+test("authenticates idtokeninfo with form credentials", async ({ ignoreHTTPSErrors }) => {
+  await withIdToken({ ignoreHTTPSErrors }, async ({ client, idTokenInfo, claims }) => {
+    const form = client.clientSecretPost();
+    await expectClaims(await idTokenInfo({ form }), claims, "Validate ID token with form credentials");
+    await expectInvalidClient(await idTokenInfo({ form: { ...form, client_secret: randomUUID() } }),
+      "Reject an incorrect form secret");
+    await expectInvalidClient(await idTokenInfo(), "Reject missing client credentials");
+  });
+});
+
+test("validates an RSA client assertion for idtokeninfo", async ({ ignoreHTTPSErrors }) => {
+  await withIdToken({ ignoreHTTPSErrors, clientAssertionAlgorithm: "RS256" },
+    async ({ client, idTokenInfo, claims, tokenEndpoint }) => {
+      const assertion = client.clientAssertionForm(tokenEndpoint);
+      await expectClaims(await idTokenInfo({ form: assertion }), claims, "Validate ID token with an RSA assertion");
+
+      const wrongAudience = client.clientAssertionForm(client.oauthUrl + "/idtokeninfo");
+      await expectInvalidClient(await idTokenInfo({ form: wrongAudience }), "Reject RSA assertion for idtokeninfo audience");
+
+      const wrongIssuer = client.clientAssertionForm(tokenEndpoint, { issuer: "unregistered-" + randomUUID() });
+      await expectInvalidClient(await idTokenInfo({ form: wrongIssuer }), "Reject RSA assertion with mismatched issuer");
+    });
+});
+
+test("authenticates idtokeninfo with an HS256 client assertion", async ({ ignoreHTTPSErrors }) => {
+  await withIdToken({ ignoreHTTPSErrors, clientAssertionAlgorithm: "HS256" },
+    async ({ client, idTokenInfo, claims, tokenEndpoint }) => {
+      const assertion = client.clientAssertionForm(tokenEndpoint);
+      await expectClaims(await idTokenInfo({ form: assertion }), claims, "Validate ID token with an HS256 assertion");
+
+      const invalid = client.clientAssertionForm(tokenEndpoint);
+      const [header, payload, signature] = invalid.client_assertion.split(".");
+      const signatureBytes = Buffer.from(signature, "base64url");
+      signatureBytes[0] ^= 1;
+      invalid.client_assertion = [header, payload, signatureBytes.toString("base64url")].join(".");
+      await expectInvalidClient(await idTokenInfo({ form: invalid }), "Reject an invalid HS256 assertion signature");
+    });
+});
+
+test("accepts an HMAC ID token without client credentials when authentication is disabled", async ({ ignoreHTTPSErrors }) => {
+  await withIdToken({ ignoreHTTPSErrors, authenticationEnabled: false }, async ({ idTokenInfo, claims }) => {
+    await expectClaims(await idTokenInfo(), claims, "Validate ID token without client credentials");
   });
 });

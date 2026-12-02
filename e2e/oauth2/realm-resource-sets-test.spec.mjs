@@ -126,11 +126,10 @@ test(ITEM_LIFECYCLE, async ({ ignoreHTTPSErrors }) => {
     expect(beforeDelete.body).toMatchObject({ _id: id, ...update });
     const currentTag = beforeDelete.response.headers().etag;
     expect(currentTag).toBe(updatedTag);
-    const deleted = await owner.send("delete", item(id), { headers: { "If-Match": currentTag } });
+    const { response: deleted } = await owner.deleteOwned(id, beforeDelete, { headers: { "If-Match": currentTag } });
     expect(deleted.status()).toBe(204);
     expect(await deleted.text()).toBe("");
     await owner.verifyGone(id);
-    expect(await owner.ids()).not.toContain(id);
   });
 });
 

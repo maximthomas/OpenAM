@@ -1887,6 +1887,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
   const prefix = `S7-PR12 ${randomUUID()} `;
   const tracked = new Set();
   const conflicts = new Set();
+  const pendingDeletions = new Set();
   const authorization = { Authorization: `Bearer ${pat}` };
   const itemPath = (id) => `${RESOURCE_SET_PATH}/${encodeURIComponent(id)}`;
   const owns = (id, body) => body?._id === id && typeof body.name === "string" && body.name.startsWith(prefix);
@@ -1912,12 +1913,15 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     if (!Array.isArray(body) || !body.every(nonemptyString)) {
       throw new Error("Resource set collection must contain only nonempty IDs");
     }
+    for (const id of body) pendingDeletions.delete(id);
     return body;
   }
 
   async function inspect(id, options) {
     const response = await send("get", itemPath(id), options);
     const body = response.status() === 200 ? await response.json().catch(() => undefined) : undefined;
+    // Later evidence of presence supersedes an earlier DELETE attempt.
+    if (response.status() === 200 || response.status() === 304) pendingDeletions.delete(id);
     if (owns(id, body)) {
       tracked.add(id);
     } else if (isJsonObject(body) && (Object.hasOwn(body, "_id") && body._id !== id ||
@@ -1944,7 +1948,17 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return result;
   }
 
-  async function verifyNotFound(id, response) {
+  async function deleteOwned(id, before, options) {
+    requireOwned(id, before);
+    pendingDeletions.add(id);
+    const response = await send("delete", itemPath(id), options);
+    const acknowledged = response.status() === 204;
+    const serverError = !acknowledged && await isServerError(response);
+    if (!acknowledged && !isTransientFailure(response) && !serverError) pendingDeletions.delete(id);
+    return { response, serverError };
+  }
+
+  async function confirmDeletion(id, response, checkInventory) {
     const operation = "Read resource set after DELETE with the owner's PAT";
     requireStatus(response, 404, operation);
     requireJsonMediaType(response, operation);
@@ -1953,12 +1967,16 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
       throw new Error("Deleted resource set read did not return its not_found error");
     }
     if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
+    if (checkInventory && (await ids()).includes(id)) {
+      throw new Error("Resource set collection still contains the deleted ID");
+    }
+    pendingDeletions.delete(id);
+    tracked.delete(id);
   }
 
   async function verifyGone(id) {
     const { response } = await inspect(id);
-    await verifyNotFound(id, response);
-    tracked.delete(id);
+    await confirmDeletion(id, response, true);
   }
 
   async function removeOwned(id) {
@@ -1967,31 +1985,37 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     if (isTransientFailure(before?.response) || (before?.response.status() === 404 && tracked.has(id))) {
       before = await readItem();
     }
-    if (before?.response.status() === 404 && !tracked.has(id)) return false;
+    if (before?.response.status() === 404) {
+      if (pendingDeletions.has(id)) {
+        await confirmDeletion(id, before.response, true);
+        return true;
+      }
+      if (!tracked.has(id)) return false;
+    }
     requireOwned(id, before);
 
     await prepareDeletion();
     for (let attempt = 0; ; attempt++) {
-      const deleted = await send("delete", itemPath(id), { headers: { "If-Match": "*" } }).catch(() => undefined);
-      if (deleted?.status() === 204) {
-        await verifyGone(id);
-        return true;
-      }
+      const { response: deleted, serverError } = await deleteOwned(id, before, { headers: { "If-Match": "*" } })
+        .catch(() => ({}));
+      const acknowledged = deleted?.status() === 204;
       const transient = isTransientFailure(deleted);
-      const serverError = deleted && await isServerError(deleted);
-      if (transient || serverError) {
+      if (acknowledged || transient || serverError) {
         // A failed request may have committed. Check before recreating its UMA resource type.
-        const after = await inspect(id);
-        if (after.response.status() === 404) {
-          await verifyNotFound(id, after.response);
-          if ((await ids()).includes(id)) throw new Error("Resource set collection still contains the deleted ID");
-          tracked.delete(id);
+        const first = await readItem();
+        const retried = isTransientFailure(first?.response);
+        const after = retried ? await inspect(id) : first;
+        if (acknowledged || after.response.status() === 404) {
+          await confirmDeletion(id, after.response, !acknowledged || retried);
           return true;
         }
         requireOwned(id, after);
         if (attempt === 0) {
           const restored = serverError && await restoreMissingType(id, after.body);
-          if (restored || transient) continue;
+          if (restored || transient) {
+            before = after;
+            continue;
+          }
         }
       }
       if (!deleted) throw new Error("Resource set DELETE request failed");
@@ -2051,7 +2075,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return { complete, failures };
   }
 
-  return { prefix, send, inspect, read, ids, warmUp, verifyGone, cleanup };
+  return { prefix, send, inspect, read, ids, warmUp, deleteOwned, verifyGone, cleanup };
 }
 
 export async function withRealmResourceSets({ ignoreHTTPSErrors, ownerCount = 1 }, run) {

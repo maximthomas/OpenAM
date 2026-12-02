@@ -1885,14 +1885,15 @@ function realmResourceSetAdmin(admin, realm, clientId) {
 
 function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMissingType }) {
   const prefix = `S7-PR12 ${randomUUID()} `;
-  const tracked = new Map();
+  const tracked = new Set();
+  const conflicts = new Set();
   const authorization = { Authorization: `Bearer ${pat}` };
   const itemPath = (id) => `${RESOURCE_SET_PATH}/${encodeURIComponent(id)}`;
   const owns = (id, body) => body?._id === id && typeof body.name === "string" && body.name.startsWith(prefix);
 
   async function recordRegistration(response) {
     const body = await response.json().catch(() => undefined);
-    if (nonemptyString(body?._id) && !tracked.has(body._id)) tracked.set(body._id, undefined);
+    if (nonemptyString(body?._id)) tracked.add(body._id);
     return response;
   }
 
@@ -1914,60 +1915,88 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return body;
   }
 
-  function remember(id, body) {
-    if (owns(id, body)) tracked.set(id, body);
-  }
-
-  async function read(id, options) {
+  async function inspect(id, options) {
     const response = await send("get", itemPath(id), options);
-    requireStatus(response, 200, "Read owned resource set");
-    requireJsonMediaType(response, "Read owned resource set");
-    const body = await fixtureJson(response, "Read owned resource set");
-    if (!owns(id, body)) throw new Error("Unexpected resource set ID or run marker");
-    remember(id, body);
+    const body = response.status() === 200 ? await response.json().catch(() => undefined) : undefined;
+    if (owns(id, body)) {
+      tracked.add(id);
+    } else if (isJsonObject(body) && (Object.hasOwn(body, "_id") && body._id !== id ||
+      Object.hasOwn(body, "name") && (typeof body.name !== "string" || !body.name.startsWith(prefix)))) {
+      // An unavailable or matching read later in the run cannot clear conflicting ownership.
+      conflicts.add(id);
+      tracked.add(id);
+    }
     return { response, body };
   }
 
-  async function verifyGone(id) {
-    const response = await send("get", itemPath(id));
-    requireStatus(response, 404, "Read resource set after DELETE with the owner's PAT");
-    const body = await fixtureJson(response, "Read resource set after DELETE");
+  function requireOwned(id, { response, body } = {}) {
+    if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
+    if (!response) throw new Error(`Ownership remains unverified for resource set ${id}`);
+    requireStatus(response, 200, "Read owned resource set");
+    requireJsonMediaType(response, "Read owned resource set");
+    if (body === undefined) throw new Error("Read owned resource set returned invalid JSON");
+    if (!owns(id, body)) throw new Error("Unexpected resource set ID or run marker");
+  }
+
+  async function read(id, options) {
+    const result = await inspect(id, options);
+    requireOwned(id, result);
+    return result;
+  }
+
+  async function verifyNotFound(id, response) {
+    const operation = "Read resource set after DELETE with the owner's PAT";
+    requireStatus(response, 404, operation);
+    requireJsonMediaType(response, operation);
+    const body = await fixtureJson(response, operation);
     if (body?.error !== "not_found" || body.error_description !== `Resource set does not exist with id ${id}`) {
       throw new Error("Deleted resource set read did not return its not_found error");
     }
+    if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
+  }
+
+  async function verifyGone(id) {
+    const { response } = await inspect(id);
+    await verifyNotFound(id, response);
     tracked.delete(id);
   }
 
-  async function removeOwned(id, failures) {
-    const readItem = () => send("get", itemPath(id));
-    let response = await readItem().catch(() => undefined);
-    if (isTransientFailure(response) || (response?.status() === 404 && tracked.has(id))) {
-      response = await readItem().catch(() => undefined);
+  async function removeOwned(id) {
+    const readItem = () => inspect(id).catch(() => undefined);
+    let before = await readItem();
+    if (isTransientFailure(before?.response) || (before?.response.status() === 404 && tracked.has(id))) {
+      before = await readItem();
     }
-    if (response?.status() === 404 && !tracked.has(id)) return false;
-
-    const current = response?.status() === 200 ? await response.json().catch(() => undefined) : undefined;
-    if (current && (
-      (Object.hasOwn(current, "_id") && current._id !== id) ||
-      (Object.hasOwn(current, "name") &&
-        (typeof current.name !== "string" || !current.name.startsWith(prefix)))
-    )) {
-      throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
-    }
-
-    const owned = owns(id, current) ? current : tracked.get(id);
-    if (!owns(id, current)) failures.push(`${id}: Could not verify the pre-DELETE ownership read`);
-    if (!owned) throw new Error(`Ownership remains unverified for resource set ${id}`);
+    if (before?.response.status() === 404 && !tracked.has(id)) return false;
+    requireOwned(id, before);
 
     await prepareDeletion();
-    const remove = () => send("delete", itemPath(id), { headers: { "If-Match": "*" } });
-    let deleted = await remove();
-    if (deleted.status() !== 204 && await isServerError(deleted) && await restoreMissingType(id, owned)) {
-      deleted = await remove();
+    for (let attempt = 0; ; attempt++) {
+      const deleted = await send("delete", itemPath(id), { headers: { "If-Match": "*" } }).catch(() => undefined);
+      if (deleted?.status() === 204) {
+        await verifyGone(id);
+        return true;
+      }
+      const transient = isTransientFailure(deleted);
+      const serverError = deleted && await isServerError(deleted);
+      if (transient || serverError) {
+        // A failed request may have committed. Check before recreating its UMA resource type.
+        const after = await inspect(id);
+        if (after.response.status() === 404) {
+          await verifyNotFound(id, after.response);
+          if ((await ids()).includes(id)) throw new Error("Resource set collection still contains the deleted ID");
+          tracked.delete(id);
+          return true;
+        }
+        requireOwned(id, after);
+        if (attempt === 0) {
+          const restored = serverError && await restoreMissingType(id, after.body);
+          if (restored || transient) continue;
+        }
+      }
+      if (!deleted) throw new Error("Resource set DELETE request failed");
+      requireStatus(deleted, 204, "Delete resource set during cleanup");
     }
-    requireStatus(deleted, 204, "Delete resource set during cleanup");
-    await verifyGone(id);
-    return true;
   }
 
   async function warmUp() {
@@ -1978,10 +2007,8 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     };
     await warmUpResourceSetStore(registrationRequest, pat, async (id) => {
       if (!nonemptyString(id)) throw new Error("Warm-up registration did not return a resource set ID");
-      if (!tracked.has(id)) tracked.set(id, undefined);
-      const failures = [];
-      await removeOwned(id, failures);
-      if (failures.length) throw new Error(failures.join("\n"));
+      tracked.add(id);
+      await removeOwned(id);
       completed = true;
     }, prefix + "warm-up", realm.endpoint("nested", RESOURCE_SET_PATH));
     if (!completed) throw new Error("Child realm resource set warm-up did not complete");
@@ -1994,11 +2021,11 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
       failures.push(`List resources before cleanup: ${error.message}`);
       return [];
     });
-    const attempted = new Set([...tracked.keys(), ...listed]);
+    const attempted = new Set([...tracked, ...listed]);
     const skippedAfterNotFound = new Set();
     for (const id of attempted) {
       try {
-        if (!(await removeOwned(id, failures))) skippedAfterNotFound.add(id);
+        if (!(await removeOwned(id))) skippedAfterNotFound.add(id);
       } catch (error) {
         complete = false;
         failures.push(error.message);
@@ -2009,7 +2036,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
       const pending = remaining.filter((id) => !attempted.has(id) || skippedAfterNotFound.has(id));
       for (const id of pending) {
         try {
-          await removeOwned(id, failures);
+          await removeOwned(id);
         } catch (error) {
           complete = false;
           failures.push(error.message);
@@ -2024,7 +2051,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return { complete, failures };
   }
 
-  return { prefix, send, read, ids, remember, warmUp, verifyGone, cleanup };
+  return { prefix, send, inspect, read, ids, warmUp, verifyGone, cleanup };
 }
 
 export async function withRealmResourceSets({ ignoreHTTPSErrors, ownerCount = 1 }, run) {
@@ -2049,6 +2076,7 @@ export async function withRealmResourceSets({ ignoreHTTPSErrors, ownerCount = 1 
       }, async (client) => {
         const policy = realmResourceSetAdmin(admin, realm, client.id);
         const fixtures = [];
+        const issuedTokenIds = new Set();
         let primaryError;
         try {
           for (let index = 0; index < ownerCount; index++) {
@@ -2061,18 +2089,24 @@ export async function withRealmResourceSets({ ignoreHTTPSErrors, ownerCount = 1 
               throw new Error("Issue a child realm PAT: request failed");
             });
             const body = await response.json().catch(() => undefined);
-            const { accessToken, refreshToken } = client.adoptTokens(body);
-            const tokens = [accessToken, refreshToken].filter(Boolean);
+            const accessToken = nonemptyString(body?.access_token) ? body.access_token : undefined;
+            const refreshToken = nonemptyString(body?.refresh_token) ? body.refresh_token : undefined;
+            // Keep each known identifier associated with its original issuance and token type.
+            const { accessToken: newAccess, refreshToken: newRefresh } = client.adoptTokens({
+              access_token: issuedTokenIds.has(accessToken) ? undefined : accessToken,
+              refresh_token: refreshToken === accessToken || issuedTokenIds.has(refreshToken) ? undefined : refreshToken,
+            });
+            const tokens = [newAccess, newRefresh].filter(Boolean);
             const incomplete = !accessToken || !refreshToken;
-            if (incomplete && (response.ok() || isTransientFailure(response))) {
+            const reused = accessToken !== newAccess || refreshToken !== newRefresh;
+            if (reused || (incomplete && (response.ok() || isTransientFailure(response)))) {
               client.retainForCleanup(user.username, tokens);
             }
             requireStatus(response, 200, "Issue a child realm PAT");
             requireJsonMediaType(response, "Issue a child realm PAT");
+            if (reused) throw new Error("PAT issuance returned reused token identifiers");
             if (incomplete) throw new Error("PAT issuance did not return both token identifiers");
-            if (fixtures.some(({ tokens }) => tokens.includes(accessToken))) {
-              throw new Error("Distinct resource owners received the same PAT");
-            }
+            for (const token of tokens) issuedTokenIds.add(token);
             const request = unreportedRequest.newContext(options);
             fixtures.push({
               username: user.username, request,

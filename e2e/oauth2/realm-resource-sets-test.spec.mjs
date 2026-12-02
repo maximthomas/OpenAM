@@ -68,12 +68,10 @@ async function expectRegistration(response, realm) {
 async function recordIdsNamed(owner, name) {
   const matched = [];
   for (const id of await owner.ids()) {
-    const response = await owner.send("get", item(id));
+    const { response, body: record } = await owner.inspect(id);
     if (response.status() === 404) continue;
     expectJson(response, 200);
-    const record = await response.json();
-    expect(record._id).toBe(id);
-    owner.remember(id, record);
+    expect(record?._id).toBe(id);
     if (record.name === name) matched.push(id);
   }
   return matched;
@@ -105,7 +103,7 @@ test(ITEM_LIFECYCLE, async ({ ignoreHTTPSErrors }) => {
       expect(await head.text()).toBe("");
     }
 
-    const cached = await owner.send("get", item(id), { headers: { "If-None-Match": etag } });
+    const { response: cached } = await owner.inspect(id, { headers: { "If-None-Match": etag } });
     expect(cached.status()).toBe(304);
     expect(cached.headers().etag).toBe(etag);
     expect(await cached.text()).toBe("");
@@ -187,7 +185,8 @@ test("lists resource sets by owner through both collection routes in a child rea
     for (const method of ["get", "put", "delete"]) {
       const options = method === "get" ? {} : { headers: { "If-Match": "*" } };
       if (method === "put") options.data = { name: first.prefix + "rejected change", scopes: ["write"] };
-      const rejected = await second.send(method, item(firstId), options);
+      const rejected = method === "get" ? (await second.inspect(firstId)).response
+        : await second.send(method, item(firstId), options);
       await expectError(rejected, 404, "not_found", `Resource set does not exist with id ${firstId}`);
       if (method !== "get") {
         const after = await first.read(firstId);

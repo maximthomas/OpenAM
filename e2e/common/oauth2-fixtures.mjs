@@ -941,7 +941,12 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     getAdminToken() { return adminSession.token; },
     trackClient(id) { clientAttempted = true; pendingClients.add(id); },
     releaseClient(id) { pendingClients.delete(id); },
-    retainAuthorizationCodeOwner(username) { userCleanupBlockers.set(username, "authorization-code cleanup"); },
+    retainUser(username) {
+      userCleanupBlockers.set(username, "Retained resource owner " + username + " for dependent cleanup");
+    },
+    retainAuthorizationCodeOwner(username) {
+      userCleanupBlockers.set(username, "Retained resource owner because authorization-code cleanup was not verified");
+    },
     endpoint(spelling, path, params = new URLSearchParams()) {
       const prefixes = {
         nested: oauthUrl,
@@ -1095,7 +1100,9 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     throw error;
   } finally {
     for (const session of sessions) {
-      if (!(await closeSession(session))) userCleanupBlockers.set(session.username, "session logout");
+      if (!(await closeSession(session))) {
+        userCleanupBlockers.set(session.username, "Retained resource owner because session logout was not verified");
+      }
       try { await session.context?.dispose(); } catch { failures.push("Dispose resource owner context failed"); }
     }
     let usersGone = true;
@@ -1103,7 +1110,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
       const blocker = userCleanupBlockers.get(record.username);
       if (blocker) {
         usersGone = false;
-        failures.push("Retained resource owner because " + blocker + " was not verified");
+        failures.push(blocker);
       } else {
         usersGone = (await remove(record)) && usersGone;
       }
@@ -1285,6 +1292,7 @@ export async function withIntrospectionClient({
   let admin, oauth, headers, administrator;
   let attemptedWrite = false;
   let authorizationAttempted = false;
+  let retainedForCleanup = false;
   let confirmedOwnership = false;
   let absentBeforeWriteCleanup = false, deletionVerified = false;
   let primaryError;
@@ -1295,6 +1303,11 @@ export async function withIntrospectionClient({
     } catch (error) {
       failures.push(operation + ": " + error.message);
     }
+  }
+
+  function retainForCleanup() {
+    retainedForCleanup = true;
+    realm?.retainUser(resourceOwner.username);
   }
 
   function adoptTokens(body) {
@@ -1581,7 +1594,7 @@ export async function withIntrospectionClient({
     const { accessToken, refreshToken } = grantType ? await issueTokens(grantType) : {};
     await run({
       id, accessToken, refreshToken, introspect, issueTokens, postRevocation, getRevocation,
-      request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost,
+      request: oauth, credentials, adoptTokens, oauthUrl, requestToken, clientSecretPost, retainForCleanup,
       clientAssertionForm: assertion?.form, setIdTokenSignedResponseAlgorithm, authorizeCode,
     });
   } catch (error) {
@@ -1603,7 +1616,7 @@ export async function withIntrospectionClient({
       }
       if (!tokensInactive) failures.push("Retained OAuth2 client because token cleanup was not verified");
       if (!codesRemoved) failures.push("Retained OAuth2 client because authorization-code cleanup was not verified");
-      for (let retry = 0; tokensInactive && codesRemoved && retry < 2; retry++) {
+      for (let retry = 0; tokensInactive && codesRemoved && !retainedForCleanup && retry < 2; retry++) {
         const response = await admin.delete(url, { headers }).catch(() => undefined);
         const state = await readClientState();
         if (state.absent) {
@@ -1618,6 +1631,7 @@ export async function withIntrospectionClient({
         break;
       }
     }
+    if (retainedForCleanup) failures.push("Retained OAuth2 client " + id + " for dependent cleanup");
     if (administrator) await attempt("Logout fixture administrator", administrator.logout);
     if (oauth) await attempt("Dispose OAuth2 request context", () => oauth.dispose());
     if (admin) await attempt("Dispose administrator request context", () => admin.dispose());

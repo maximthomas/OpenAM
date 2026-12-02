@@ -749,6 +749,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
   const configUrl = OPENAM_BASE + "/json/realms/root/realms/" + name;
   const oauthUrl = OPENAM_BASE + "/oauth2/realms/root/realms/" + name;
   const providerUrl = configUrl + "/realm-config/services/oauth-oidc";
+  const registrationClientsUrl = configUrl + "/realm-config/agents/OAuth2Client";
   const options = { ignoreHTTPSErrors, maxRedirects: 0 };
   const admin = unreportedRequest.newContext(options);
   const adminSession = { username: ADMIN_USER, realm: "/" };
@@ -756,7 +757,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
   const userCleanupBlockers = new Map();
   const bootstrapName = "s7j1-bootstrap-" + randomUUID();
   let bootstrapAttempted = false, bootstrapId, bootstrapConfirmed = false, clientAttempted = false;
-  let configHeaders, userHeaders, primaryError, bootstrapped = false;
+  let configHeaders, userHeaders, primaryError, registrationAttempt, bootstrapped = false;
   const realmRecord = {
     label: "realm", url: realmsUrl + "/" + realmId, collection: realmsUrl,
     params: { _queryFilter: "true" }, attempted: false, confirmed: false,
@@ -935,9 +936,124 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     if (foreignClient) failures.push("Foreign or unresolved realm client was preserved");
     return final.complete && final.rows.length === 0 && failures.length === initialFailureCount;
   }
+  function registrationClientUrl(id) {
+    if (id === "." || id === "..") throw new Error("Registration client ID is not an item path segment");
+    return registrationClientsUrl + "/" + encodeURIComponent(id);
+  }
+
+  async function readRegistrationClient(id, get = admin.get) {
+    const operation = "Read realm registration client";
+    const response = await get(registrationClientUrl(id), {
+      headers: adminHeaders(adminSession.token, AGENT_VERSION),
+    });
+    if (response.status() === 404) return null;
+    requireStatus(response, 200, operation);
+    requireJsonMediaType(response, operation);
+    const record = await fixtureJson(response, operation);
+    if (!isJsonObject(record)) throw new Error("Invalid realm registration client record");
+    return record;
+  }
+
+  function rememberRegistrationClient(record) {
+    const { ids, marker, foreignIds } = registrationAttempt;
+    const observedIds = clientNames(record).includes(marker) ? ids : foreignIds;
+    observedIds.add(record._id);
+  }
+
+  async function listRegistrationClients({ allowUninitialized = false } = {}, get = admin.get) {
+    const operation = "List realm registration clients";
+    const response = await get(registrationClientsUrl, {
+      headers: adminHeaders(adminSession.token, AGENT_VERSION), params: { _queryFilter: "true" },
+    });
+    if (allowUninitialized && response.status() === 404) {
+      requireJsonMediaType(response, operation);
+      const error = await fixtureJson(response, operation);
+      if (error?.code === 404 && error.reason === "Not Found" && error.message === "Parent service does not exist.") {
+        return [];
+      }
+    }
+    requireStatus(response, 200, operation);
+    requireJsonMediaType(response, operation);
+    const page = await fixtureJson(response, operation);
+    const rows = Array.isArray(page?.result) ? page.result : [];
+    const validRows = rows.filter((row) => isJsonObject(row) && nonemptyString(row._id));
+    // Cleanup must account for IDs the test already saw even if later inventories omit them.
+    validRows.forEach(rememberRegistrationClient);
+    if (!isCompleteCollection(page) || validRows.length !== rows.length) {
+      throw new Error("Realm registration client collection is invalid or incomplete");
+    }
+    return rows;
+  }
+
+  async function removeRegistrationClients() {
+    if (!registrationAttempt) return true;
+    const { ids, marker, foreignIds } = registrationAttempt;
+    const initialFailureCount = failures.length;
+    const cleanupGet = (url, options) => read(() => admin.get(url, options));
+    const inventory = () => listRegistrationClients({ allowUninitialized: true }, cleanupGet).catch((error) => {
+      failures.push(error.message);
+      return undefined;
+    });
+    const initial = await inventory();
+    const listedIds = new Set(initial?.map((row) => row._id));
+    if (foreignIds.size) failures.push("Foreign realm registration client was preserved");
+
+    for (const id of ids) {
+      try {
+        const before = await readRegistrationClient(id, cleanupGet);
+        if (foreignIds.has(id) || (before && (before._id !== id || !clientNames(before).includes(marker)))) {
+          throw new Error("Registration client with an unexpected ID or name was preserved");
+        }
+        if (before === null) {
+          if (listedIds.has(id)) throw new Error("Registration client GET returned HTTP 404 for a listed client");
+          continue;
+        }
+        if (initial && !listedIds.has(id)) failures.push("Registration client collection omitted a directly readable client");
+
+        const deleted = await admin.delete(registrationClientUrl(id), {
+          headers: adminHeaders(adminSession.token, AGENT_VERSION),
+        }).catch(() => undefined);
+        if ((await readRegistrationClient(id, cleanupGet)) !== null) {
+          throw new Error("Registration client is still readable after DELETE");
+        }
+        if (deleted && !deleted.ok() && !isTransientFailure(deleted)) {
+          failures.push("Delete realm registration client returned HTTP " + deleted.status());
+        }
+      } catch (error) {
+        failures.push(error.message);
+      }
+    }
+    const remaining = await inventory();
+    if (remaining?.length) failures.push("Realm registration client collection is not empty after cleanup");
+    return remaining?.length === 0 && failures.length === initialFailureCount;
+  }
+
   const realm = {
     name, configUrl, oauthUrl, providerUrl,
     getAdminToken() { return adminSession.token; },
+    async readProviderConfig() {
+      const operation = "Read realm provider settings";
+      const response = await admin.get(providerUrl, { headers: configHeaders });
+      requireStatus(response, 200, operation);
+      requireJsonMediaType(response, operation);
+      return fixtureJson(response, operation);
+    },
+    trackRegistration(id, marker) {
+      if (registrationAttempt) throw new Error("The realm already has a tracked registration attempt");
+      const ids = new Set([id]);
+      registrationAttempt = { ids, marker, foreignIds: new Set() };
+      return {
+        captureReturnedId(returnedId) {
+          if (nonemptyString(returnedId)) ids.add(returnedId);
+        },
+        async readClient(clientId) {
+          const record = await readRegistrationClient(clientId);
+          if (nonemptyString(record?._id)) rememberRegistrationClient(record);
+          return record;
+        },
+        listClients: listRegistrationClients,
+      };
+    },
     trackClient(id) { clientAttempted = true; pendingClients.add(id); },
     releaseClient(id) { pendingClients.delete(id); },
     retainUser(username) {
@@ -1115,10 +1231,12 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
       }
     }
     const bootstrapGone = await removeBootstrapClients();
-    if (usersGone && bootstrapGone && pendingClients.size === 0) {
+    const registrationsGone = await removeRegistrationClients();
+    if (usersGone && bootstrapGone && registrationsGone && pendingClients.size === 0) {
       await remove(realmRecord);
     } else {
-      failures.push("Retained test realm because dependent cleanup was not verified");
+      failures.push("Retained test realm because dependent cleanup was not verified" +
+        (registrationAttempt ? ": " + name : ""));
     }
     if (nonemptyString(adminSession.token)) await closeSession(adminSession);
     try { await admin.dispose(); } catch { failures.push("Dispose administrator context failed"); }

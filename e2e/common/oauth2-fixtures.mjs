@@ -78,8 +78,10 @@ function adminHeaders(adminToken, version) {
  * ignores the duplicate add and both answer 201, an external one answers 500. So the outcome is judged on a
  * re-read, not on the create's status.
  */
-async function ensureRealmService(adminToken, request, service, data) {
-  const url = `${OPENAM_BASE}/json/realms/${REALM}/realm-config/services/${service}`;
+async function ensureRealmService(
+  adminToken, request, service, data, configUrl = `${OPENAM_BASE}/json/realms/${REALM}`,
+) {
+  const url = `${configUrl}/realm-config/services/${service}`;
   const headers = adminHeaders(adminToken, CONFIG_VERSION);
   const existing = await request.get(url, { headers });
   if (existing.ok()) {
@@ -180,8 +182,8 @@ async function assertProviderConfig(adminToken, request, writeError) {
  * Ensures the realm has a UMA provider. Without it every /uma protocol endpoint answers
  * `404 No UMA provider for realm /`, and the resource_set registration endpoint has nothing to point at.
  */
-export async function ensureUmaProvider(adminToken, request) {
-  await ensureRealmService(adminToken, request, "uma", {});
+export async function ensureUmaProvider(adminToken, request, configUrl) {
+  await ensureRealmService(adminToken, request, "uma", {}, configUrl);
 }
 
 /**
@@ -401,10 +403,11 @@ async function isServerError(response) {
  */
 export async function warmUpResourceSetStore(
   request, pat, cleanup = (id) => deleteResourceSet(request, pat, id), namePrefix = "warmup",
+  collectionUrl = `${OPENAM_BASE}/oauth2/resource_set`,
 ) {
   const deadline = Date.now() + 30_000;
   for (let attempt = 1; ; attempt++) {
-    const response = await request.post(`${OPENAM_BASE}/oauth2/resource_set`, {
+    const response = await request.post(collectionUrl, {
       headers: { Authorization: `Bearer ${pat}`, "Content-Type": "application/json" },
       data: { name: uniqueName(namePrefix), scopes: ["read"] },
     });
@@ -415,17 +418,16 @@ export async function warmUpResourceSetStore(
       await cleanup((await response.json())._id);
       return;
     }
-    const body = await response.text();
     if (!(await isServerError(response))) {
       // Not a warm-up problem: registration reached a real decision (bad token, missing UMA provider...).
       // Let the tests report it against their own assertions rather than masking it here.
-      console.log(`[fixtures] resource-set warm-up saw a real answer: ${response.status()} ${body}`);
+      console.log(`[fixtures] resource-set warm-up got HTTP ${response.status()} on attempt ${attempt}`);
       return;
     }
     if (Date.now() > deadline) {
       // Failing here rather than returning: the whole point of this helper is to absorb the wait in setup,
       // so exhausting the deadline is a setup failure, not something to rediscover one assertion at a time.
-      throw new Error(`resource-set store never became ready: ${response.status()} ${body}`);
+      throw new Error(`Resource-set store never became ready after ${attempt} attempts (HTTP ${response.status()})`);
     }
     await new Promise((resolve) => setTimeout(resolve, 1000));
   }
@@ -746,7 +748,7 @@ async function eraseAuthorizationCode(admin, headers, code, owner) {
 }
 
 /** Own a child realm and any clients, users, or sessions explicitly requested by its test. */
-export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {} }, run) {
+export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}, configureProvider = true }, run) {
   const name = "s7j1-" + randomUUID();
   const ownershipAlias = "s7j1-owner-" + randomUUID() + ".invalid";
   const realmId = Buffer.from("/" + name).toString("base64url");
@@ -1255,22 +1257,24 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     requireStatus(created, 201, "Create test realm");
     realmRecord.confirmed = realmRecord.owns(await fixtureJson(created, "Create test realm"));
     if (!realmRecord.confirmed) throw new Error("Realm creation returned an unexpected identity");
-    const provider = await admin.post(providerUrl + "?_action=create", {
-      headers: configHeaders,
-      data: {
-        ...providerConfig,
-        coreOAuth2Config: {
-          savedConsentAttribute: "description", issueRefreshToken: true,
-          ...providerConfig.coreOAuth2Config,
+    if (configureProvider) {
+      const provider = await admin.post(providerUrl + "?_action=create", {
+        headers: configHeaders,
+        data: {
+          ...providerConfig,
+          coreOAuth2Config: {
+            savedConsentAttribute: "description", issueRefreshToken: true,
+            ...providerConfig.coreOAuth2Config,
+          },
+          advancedOAuth2Config: {
+            clientsCanSkipConsent: true, codeVerifierEnforced: false,
+            supportedScopes: [SCOPE, "openid"], defaultScopes: [SCOPE],
+            ...providerConfig.advancedOAuth2Config,
+          },
         },
-        advancedOAuth2Config: {
-          clientsCanSkipConsent: true, codeVerifierEnforced: false,
-          supportedScopes: [SCOPE, "openid"], defaultScopes: [SCOPE],
-          ...providerConfig.advancedOAuth2Config,
-        },
-      },
-    });
-    requireStatus(provider, 201, "Create test realm provider");
+      });
+      requireStatus(provider, 201, "Create test realm provider");
+    }
     return await run(realm);
   } catch (error) {
     primaryError = error;
@@ -1466,6 +1470,7 @@ export async function withIntrospectionClient({
   const failures = [];
   const grantTypes = [grantType ?? "client_credentials", ...additionalGrantTypes];
   const issuedTokens = { refresh_token: new Set(), access_token: new Set() };
+  const retainedTokens = new Set();
   const authorizationCodes = new Set();
   let issuanceCount = 0;
   let admin, oauth, headers, administrator;
@@ -1484,9 +1489,10 @@ export async function withIntrospectionClient({
     }
   }
 
-  function retainForCleanup() {
+  function retainForCleanup(username = resourceOwner.username, tokens = []) {
     retainedForCleanup = true;
-    realm?.retainUser(resourceOwner.username);
+    realm?.retainUser(username);
+    for (const token of tokens) retainedTokens.add(token);
   }
 
   function adoptTokens(body) {
@@ -1784,13 +1790,15 @@ export async function withIntrospectionClient({
     if (!codesRemoved) realm?.retainAuthorizationCodeOwner(resourceOwner.username);
     if (attemptedWrite && await confirmClientOwnership()) {
       for (const [type, tokens] of Object.entries(issuedTokens)) {
-        for (const token of tokens) await checkTokenBeforeRevocation(token, type);
+        for (const token of tokens) {
+          if (!retainedTokens.has(token)) await checkTokenBeforeRevocation(token, type);
+        }
       }
       // Revoke refresh tokens first, then explicitly revoke access tokens left outside a cascade.
       let tokensInactive = true;
       for (const [type, tokens] of Object.entries(issuedTokens)) {
         for (const token of tokens) {
-          if (!(await revokeAndVerify(token, type))) tokensInactive = false;
+          if (!retainedTokens.has(token) && !(await revokeAndVerify(token, type))) tokensInactive = false;
         }
       }
       if (!tokensInactive) failures.push("Retained OAuth2 client because token cleanup was not verified");
@@ -1821,6 +1829,346 @@ export async function withIntrospectionClient({
       throw new Error("OAuth2 fixture cleanup failed:\n" + failures.join("\n"), { cause: primaryError });
     }
   }
+}
+
+const UMA_SCOPE = "uma_protection";
+const RESOURCE_SET_PATH = "/resource_set";
+
+function realmResourceSetAdmin(admin, realm, clientId) {
+  const adminToken = realm.getAdminToken();
+  const typeHeaders = adminHeaders(adminToken, { "Accept-API-Version": "resource=1.0" });
+  const appHeaders = adminHeaders(adminToken, { "Accept-API-Version": "resource=2.1" });
+  const typesUrl = `${realm.configUrl}/resourcetypes`;
+  const appUrl = `${realm.configUrl}/applications/${encodeURIComponent(clientId)}`;
+  let ready = false;
+
+  async function prepareDeletion() {
+    if (ready) return;
+    const types = await admin.get(typesUrl, { headers: typeHeaders, params: { _queryFilter: 'name eq "URL"' } });
+    requireStatus(types, 200, "Read the child realm URL resource type");
+    const { result } = await fixtureJson(types, "Read the child realm URL resource type");
+    const uuid = result?.length === 1 ? result[0].uuid : undefined;
+    if (!nonemptyString(uuid)) throw new Error("Expected exactly one URL resource type");
+
+    const app = await admin.get(appUrl, { headers: appHeaders });
+    requireStatus(app, 200, "Read the child realm UMA application");
+    const data = await fixtureJson(app, "Read the child realm UMA application");
+    if (data._id !== clientId) throw new Error("Unexpected UMA application ID");
+    const uuids = data.resourceTypeUuids ?? [];
+    if (!uuids.includes(uuid)) {
+      const updated = await admin.put(appUrl, {
+        headers: appHeaders, data: { ...data, resourceTypeUuids: [...uuids, uuid] },
+      });
+      requireStatus(updated, 200, "Keep the URL resource type attached to the UMA application");
+    }
+    ready = true;
+  }
+
+  async function restoreMissingType(id, resource) {
+    const existing = await admin.get(`${typesUrl}/${encodeURIComponent(id)}`, { headers: typeHeaders });
+    if (existing.status() !== 404) return false;
+    const restored = await admin.post(`${typesUrl}?_action=create`, {
+      headers: typeHeaders,
+      data: {
+        uuid: id,
+        name: `${resource.name} - ${id}`,
+        patterns: ["uma://-*-"],
+        actions: Object.fromEntries(resource.scopes.map((scope) => [scope, true])),
+      },
+    });
+    requireStatus(restored, 201, "Restore the missing child realm UMA resource type");
+    return true;
+  }
+
+  return { prepareDeletion, restoreMissingType };
+}
+
+function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMissingType }) {
+  const prefix = `S7-PR12 ${randomUUID()} `;
+  const tracked = new Set();
+  const conflicts = new Set();
+  const pendingDeletions = new Set();
+  const authorization = { Authorization: `Bearer ${pat}` };
+  const itemPath = (id) => `${RESOURCE_SET_PATH}/${encodeURIComponent(id)}`;
+  const owns = (id, body) => body?._id === id && typeof body.name === "string" && body.name.startsWith(prefix);
+
+  async function recordRegistration(response) {
+    const body = await response.json().catch(() => undefined);
+    if (nonemptyString(body?._id)) tracked.add(body._id);
+    return response;
+  }
+
+  async function send(method, path, { spelling = "nested", params, headers, data } = {}) {
+    const response = await request[method](realm.endpoint(spelling, path, params), {
+      headers: { ...authorization, ...headers }, data,
+    }).catch(() => { throw new Error(`Resource set ${method.toUpperCase()} request failed`); });
+    return method === "post" ? recordRegistration(response) : response;
+  }
+
+  async function ids({ retryTransient = false } = {}) {
+    const listResources = () => send("get", RESOURCE_SET_PATH + "/", { params: { _queryId: "*" } });
+    let list = retryTransient ? await listResources().catch(() => undefined) : await listResources();
+    if (retryTransient && isTransientFailure(list)) list = await listResources();
+    requireStatus(list, 200, "List owner resource sets");
+    requireJsonMediaType(list, "List owner resource sets");
+    const body = await fixtureJson(list, "List owner resource sets");
+    if (!Array.isArray(body) || !body.every(nonemptyString)) {
+      throw new Error("Resource set collection must contain only nonempty IDs");
+    }
+    for (const id of body) pendingDeletions.delete(id);
+    return body;
+  }
+
+  const cleanupIds = () => ids({ retryTransient: true });
+
+  async function inspect(id, options) {
+    const response = await send("get", itemPath(id), options);
+    const body = response.status() === 200 ? await response.json().catch(() => undefined) : undefined;
+    // Later evidence of presence supersedes an earlier DELETE attempt.
+    if (response.status() === 200 || response.status() === 304) pendingDeletions.delete(id);
+    if (owns(id, body)) {
+      tracked.add(id);
+    } else if (isJsonObject(body) && (Object.hasOwn(body, "_id") && body._id !== id ||
+      Object.hasOwn(body, "name") && (typeof body.name !== "string" || !body.name.startsWith(prefix)))) {
+      // An unavailable or matching read later in the run cannot clear conflicting ownership.
+      conflicts.add(id);
+      tracked.add(id);
+    }
+    return { response, body };
+  }
+
+  function requireOwned(id, { response, body } = {}) {
+    if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
+    if (!response) throw new Error(`Ownership remains unverified for resource set ${id}`);
+    requireStatus(response, 200, "Read owned resource set");
+    requireJsonMediaType(response, "Read owned resource set");
+    if (body === undefined) throw new Error("Read owned resource set returned invalid JSON");
+    if (!owns(id, body)) throw new Error("Unexpected resource set ID or run marker");
+  }
+
+  async function read(id, options) {
+    const result = await inspect(id, options);
+    requireOwned(id, result);
+    return result;
+  }
+
+  async function deleteOwned(id, before, options) {
+    requireOwned(id, before);
+    pendingDeletions.add(id);
+    const response = await send("delete", itemPath(id), options);
+    const acknowledged = response.status() === 204;
+    const serverError = !acknowledged && await isServerError(response);
+    if (!acknowledged && !isTransientFailure(response) && !serverError) pendingDeletions.delete(id);
+    return { response, serverError };
+  }
+
+  async function confirmDeletion(id, response, inventory) {
+    const operation = "Read resource set after DELETE with the owner's PAT";
+    requireStatus(response, 404, operation);
+    requireJsonMediaType(response, operation);
+    const body = await fixtureJson(response, operation);
+    if (body?.error !== "not_found" || body.error_description !== `Resource set does not exist with id ${id}`) {
+      throw new Error("Deleted resource set read did not return its not_found error");
+    }
+    if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
+    if (inventory && (await inventory()).includes(id)) {
+      throw new Error("Resource set collection still contains the deleted ID");
+    }
+    pendingDeletions.delete(id);
+    tracked.delete(id);
+  }
+
+  async function verifyGone(id) {
+    const { response } = await inspect(id);
+    await confirmDeletion(id, response, ids);
+  }
+
+  async function removeOwned(id) {
+    const readItem = () => inspect(id).catch(() => undefined);
+    let before = await readItem();
+    if (isTransientFailure(before?.response) || (before?.response.status() === 404 && tracked.has(id))) {
+      before = await readItem();
+    }
+    if (before?.response.status() === 404) {
+      if (pendingDeletions.has(id)) {
+        await confirmDeletion(id, before.response, cleanupIds);
+        return true;
+      }
+      if (!tracked.has(id)) return false;
+    }
+    requireOwned(id, before);
+
+    await prepareDeletion();
+    for (let attempt = 0; ; attempt++) {
+      const { response: deleted, serverError } = await deleteOwned(id, before, { headers: { "If-Match": "*" } })
+        .catch(() => ({}));
+      const acknowledged = deleted?.status() === 204;
+      const transient = isTransientFailure(deleted);
+      if (acknowledged || transient || serverError) {
+        // A failed request may have committed. Check before recreating its UMA resource type.
+        const first = await readItem();
+        const retried = isTransientFailure(first?.response);
+        const after = retried ? await inspect(id) : first;
+        if (acknowledged || after.response.status() === 404) {
+          await confirmDeletion(id, after.response, !acknowledged || retried ? cleanupIds : undefined);
+          return true;
+        }
+        requireOwned(id, after);
+        if (attempt === 0) {
+          const restored = serverError && await restoreMissingType(id, after.body);
+          if (restored || transient) {
+            before = after;
+            continue;
+          }
+        }
+      }
+      if (!deleted) throw new Error("Resource set DELETE request failed");
+      requireStatus(deleted, 204, "Delete resource set during cleanup");
+    }
+  }
+
+  async function warmUp() {
+    let completed = false;
+    const registrationRequest = {
+      post: (url, options) => request.post(url, options).then(recordRegistration)
+        .catch(() => { throw new Error("Resource set warm-up POST failed"); }),
+    };
+    await warmUpResourceSetStore(registrationRequest, pat, async (id) => {
+      if (!nonemptyString(id)) throw new Error("Warm-up registration did not return a resource set ID");
+      tracked.add(id);
+      await removeOwned(id);
+      completed = true;
+    }, prefix + "warm-up", realm.endpoint("nested", RESOURCE_SET_PATH));
+    if (!completed) throw new Error("Child realm resource set warm-up did not complete");
+  }
+
+  async function cleanup() {
+    const failures = [];
+    let complete = true;
+    const listed = await ids().catch((error) => {
+      failures.push(`List resources before cleanup: ${error.message}`);
+      return [];
+    });
+    const attempted = new Set([...tracked, ...listed]);
+    const skippedAfterNotFound = new Set();
+    for (const id of attempted) {
+      try {
+        if (!(await removeOwned(id))) skippedAfterNotFound.add(id);
+      } catch (error) {
+        complete = false;
+        failures.push(error.message);
+      }
+    }
+    try {
+      const remaining = await cleanupIds();
+      const pending = remaining.filter((id) => !attempted.has(id) || skippedAfterNotFound.has(id));
+      for (const id of pending) {
+        try {
+          await removeOwned(id);
+        } catch (error) {
+          complete = false;
+          failures.push(error.message);
+        }
+      }
+      const finalIds = pending.length ? await cleanupIds() : remaining;
+      if (finalIds.length) throw new Error("Resource set collection remains populated");
+    } catch (error) {
+      complete = false;
+      failures.push(`Verify resource set collection after cleanup: ${error.message}`);
+    }
+    return { complete, failures };
+  }
+
+  return { prefix, send, inspect, read, ids, warmUp, deleteOwned, verifyGone, cleanup };
+}
+
+export async function withRealmResourceSets({ ignoreHTTPSErrors, ownerCount = 1 }, run) {
+  const options = { ignoreHTTPSErrors, maxRedirects: 0 };
+  await withRealmProvider({
+    ignoreHTTPSErrors,
+    providerConfig: { advancedOAuth2Config: { supportedScopes: [SCOPE, "openid", UMA_SCOPE] } },
+  }, async (realm) => {
+    const admin = unreportedRequest.newContext(options);
+    try {
+      await runClientSetup(admin, "Ensure child realm UMA provider",
+        (safeAdmin) => ensureUmaProvider(realm.getAdminToken(), safeAdmin, realm.configUrl));
+      await realm.bootstrapAgentService();
+      await withIntrospectionClient({
+        ignoreHTTPSErrors, realm, prefix: "s7j4", additionalGrantTypes: ["password"],
+        allowedScopes: [UMA_SCOPE],
+        clientData: {
+          [CLIENT_ATTR + "defaultScopes"]: [`[0]=${UMA_SCOPE}`],
+          [CLIENT_ATTR + "redirectionURIs"]: [`[0]=${REDIRECT_URI}`],
+          isConsentImplied: true,
+        },
+      }, async (client) => {
+        const policy = realmResourceSetAdmin(admin, realm, client.id);
+        const fixtures = [];
+        const issuedTokenIds = new Set();
+        let primaryError;
+        try {
+          for (let index = 0; index < ownerCount; index++) {
+            const user = await realm.createUser();
+            const response = await client.request.post(realm.endpoint("nested", "/access_token"), {
+              headers: client.credentials,
+              form: { grant_type: "password", username: user.username, password: user.password, scope: UMA_SCOPE },
+            }).catch(() => {
+              client.retainForCleanup(user.username);
+              throw new Error("Issue a child realm PAT: request failed");
+            });
+            const body = await response.json().catch(() => undefined);
+            const accessToken = nonemptyString(body?.access_token) ? body.access_token : undefined;
+            const refreshToken = nonemptyString(body?.refresh_token) ? body.refresh_token : undefined;
+            // Keep each known identifier associated with its original issuance and token type.
+            const { accessToken: newAccess, refreshToken: newRefresh } = client.adoptTokens({
+              access_token: issuedTokenIds.has(accessToken) ? undefined : accessToken,
+              refresh_token: refreshToken === accessToken || issuedTokenIds.has(refreshToken) ? undefined : refreshToken,
+            });
+            const tokens = [newAccess, newRefresh].filter(Boolean);
+            const incomplete = !accessToken || !refreshToken;
+            const reused = accessToken !== newAccess || refreshToken !== newRefresh;
+            if (reused || (incomplete && (response.ok() || isTransientFailure(response)))) {
+              client.retainForCleanup(user.username, tokens);
+            }
+            requireStatus(response, 200, "Issue a child realm PAT");
+            requireJsonMediaType(response, "Issue a child realm PAT");
+            if (reused) throw new Error("PAT issuance returned reused token identifiers");
+            if (incomplete) throw new Error("PAT issuance did not return both token identifiers");
+            for (const token of tokens) issuedTokenIds.add(token);
+            const request = unreportedRequest.newContext(options);
+            fixtures.push({
+              username: user.username, request,
+              tokens,
+              owner: realmResourceSetOwner(request, realm, accessToken, policy),
+            });
+          }
+          await run({ realm, owners: fixtures.map(({ owner }) => owner), prepareDeletion: policy.prepareDeletion });
+        } catch (error) {
+          primaryError = error;
+          throw error;
+        } finally {
+          const failures = [];
+          for (const { username, tokens, request, owner } of fixtures) {
+            try {
+              const result = await owner.cleanup();
+              if (!result.complete) client.retainForCleanup(username, tokens);
+              failures.push(...result.failures);
+            } catch (error) {
+              client.retainForCleanup(username, tokens);
+              failures.push(error.message);
+            } finally {
+              await request.dispose().catch(() => failures.push("Dispose owner request context failed"));
+            }
+          }
+          if (failures.length) {
+            throw new Error(`UMA fixture cleanup failed:\n${failures.join("\n")}`, { cause: primaryError });
+          }
+        }
+      });
+    } finally {
+      await admin.dispose();
+    }
+  });
 }
 
 export async function withConsentClient({

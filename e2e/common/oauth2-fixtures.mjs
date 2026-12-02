@@ -748,7 +748,7 @@ async function eraseAuthorizationCode(admin, headers, code, owner) {
 }
 
 /** Own a child realm and any clients, users, or sessions explicitly requested by its test. */
-export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {} }, run) {
+export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}, configureProvider = true }, run) {
   const name = "s7j1-" + randomUUID();
   const ownershipAlias = "s7j1-owner-" + randomUUID() + ".invalid";
   const realmId = Buffer.from("/" + name).toString("base64url");
@@ -1257,22 +1257,24 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     requireStatus(created, 201, "Create test realm");
     realmRecord.confirmed = realmRecord.owns(await fixtureJson(created, "Create test realm"));
     if (!realmRecord.confirmed) throw new Error("Realm creation returned an unexpected identity");
-    const provider = await admin.post(providerUrl + "?_action=create", {
-      headers: configHeaders,
-      data: {
-        ...providerConfig,
-        coreOAuth2Config: {
-          savedConsentAttribute: "description", issueRefreshToken: true,
-          ...providerConfig.coreOAuth2Config,
+    if (configureProvider) {
+      const provider = await admin.post(providerUrl + "?_action=create", {
+        headers: configHeaders,
+        data: {
+          ...providerConfig,
+          coreOAuth2Config: {
+            savedConsentAttribute: "description", issueRefreshToken: true,
+            ...providerConfig.coreOAuth2Config,
+          },
+          advancedOAuth2Config: {
+            clientsCanSkipConsent: true, codeVerifierEnforced: false,
+            supportedScopes: [SCOPE, "openid"], defaultScopes: [SCOPE],
+            ...providerConfig.advancedOAuth2Config,
+          },
         },
-        advancedOAuth2Config: {
-          clientsCanSkipConsent: true, codeVerifierEnforced: false,
-          supportedScopes: [SCOPE, "openid"], defaultScopes: [SCOPE],
-          ...providerConfig.advancedOAuth2Config,
-        },
-      },
-    });
-    requireStatus(provider, 201, "Create test realm provider");
+      });
+      requireStatus(provider, 201, "Create test realm provider");
+    }
     return await run(realm);
   } catch (error) {
     primaryError = error;

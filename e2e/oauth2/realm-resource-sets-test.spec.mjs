@@ -14,10 +14,11 @@
  * Copyright 2026 3A Systems, LLC.
  */
 
+import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { expect, test } from "@playwright/test";
 import { OPENAM_BASE } from "../common/openam-commons.mjs";
-import { withRealmResourceSets } from "../common/oauth2-fixtures.mjs";
+import { unreportedRequest, withRealmProvider, withRealmResourceSets } from "../common/oauth2-fixtures.mjs";
 
 const COLLECTION = "/resource_set";
 const SPELLINGS = ["nested", "legacy", "flat", "query"];
@@ -134,3 +135,91 @@ test(ITEM_LIFECYCLE, async ({ ignoreHTTPSErrors }) => {
     expect(await owner.ids()).not.toContain(id);
   });
 });
+
+test("lists resource sets by owner through both collection routes in a child realm", async ({ ignoreHTTPSErrors }) => {
+  await withRealmResourceSets({ ignoreHTTPSErrors, ownerCount: 2 }, async ({ realm, owners: [first, second] }) => {
+    await first.warmUp();
+    const data = { name: first.prefix + "first owner", scopes: ["read"] };
+    const firstId = await expectRegistration(await first.send("post", COLLECTION, { data }), realm);
+    const secondData = { name: second.prefix + "second owner", scopes: ["read"] };
+    const secondId = await expectRegistration(await second.send("post", COLLECTION + "/", { data: secondData }), realm);
+    expect(secondId).not.toBe(firstId);
+
+    for (const [owner, ownId, foreignId, ownedData] of [
+      [first, firstId, secondId, data],
+      [second, secondId, firstId, secondData],
+    ]) {
+      for (const spelling of SPELLINGS) {
+        expect((await owner.read(ownId, { spelling })).body).toMatchObject({ _id: ownId, ...ownedData });
+        for (const path of [COLLECTION, COLLECTION + "/"]) {
+          const list = await owner.send("get", path, { spelling });
+          expectJson(list, 200);
+          expectNoCacheHeaders(list);
+          expect(list.headers().etag).toBeUndefined();
+          const ids = await list.json();
+          expect(ids).toEqual(expect.arrayContaining([ownId]));
+          expect(ids).not.toContain(foreignId);
+
+          const head = await owner.send("head", path, { spelling });
+          expectJson(head, 200);
+          expectNoCacheHeaders(head);
+          expect(head.headers().etag).toBeUndefined();
+          expect(await head.text()).toBe("");
+        }
+        const query = await owner.send("get", COLLECTION + "/", {
+          spelling, params: { _queryId: "*" },
+        });
+        expectJson(query, 200);
+        const ids = await query.json();
+        expect(ids).toEqual(expect.arrayContaining([ownId]));
+        expect(ids).not.toContain(foreignId);
+      }
+    }
+
+    const original = await first.read(firstId);
+    const duplicate = await first.send("post", COLLECTION + "/", { data });
+    await expectError(duplicate, 400, "Bad Request", `A shared item with the name '${data.name}' already exists`);
+    expect(await recordIdsNamed(first, data.name)).toEqual([firstId]);
+    const unchanged = await first.read(firstId);
+    expect(unchanged.body).toEqual(original.body);
+    expect(unchanged.response.headers().etag).toBe(original.response.headers().etag);
+
+    for (const method of ["get", "put", "delete"]) {
+      const options = method === "get" ? {} : { headers: { "If-Match": "*" } };
+      if (method === "put") options.data = { name: first.prefix + "rejected change", scopes: ["write"] };
+      const rejected = await second.send(method, item(firstId), options);
+      await expectError(rejected, 404, "not_found", `Resource set does not exist with id ${firstId}`);
+      if (method !== "get") {
+        const after = await first.read(firstId);
+        expect(after.body).toEqual(original.body);
+        expect(after.response.headers().etag).toBe(original.response.headers().etag);
+      }
+    }
+  });
+});
+
+for (const [label, headers] of [
+  ["a missing", {}],
+  ["an invalid", { Authorization: "Bearer not-a-real-resource-set-token" }],
+]) {
+  test(`rejects ${label} bearer on child realm resource set routes`, async ({ ignoreHTTPSErrors }) => {
+    const request = unreportedRequest.newContext({ ignoreHTTPSErrors, maxRedirects: 0 });
+    const paths = [COLLECTION, COLLECTION + "/", item(randomUUID())];
+    async function check(url) {
+      const response = await request.get(url, { headers });
+      await expectError(response, 401, "invalid_token",
+        "The access token provided is expired, revoked, malformed, or invalid for other reasons.");
+      expectNoCacheHeaders(response);
+      // The target contract sends WWW-Authenticate: Bearer.
+      expect(response.headers()["www-authenticate"]).toBeUndefined();
+    }
+    try {
+      for (const path of paths) await check(`${OPENAM_BASE}/oauth2${path}`);
+      await withRealmProvider({ ignoreHTTPSErrors, configureProvider: false }, async (realm) => {
+        for (const path of paths) await check(realm.endpoint("nested", path));
+      });
+    } finally {
+      await request.dispose();
+    }
+  });
+}

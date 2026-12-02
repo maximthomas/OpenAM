@@ -1905,8 +1905,10 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return method === "post" ? recordRegistration(response) : response;
   }
 
-  async function ids() {
-    const list = await send("get", RESOURCE_SET_PATH + "/", { params: { _queryId: "*" } });
+  async function ids({ retryTransient = false } = {}) {
+    const listResources = () => send("get", RESOURCE_SET_PATH + "/", { params: { _queryId: "*" } });
+    let list = retryTransient ? await listResources().catch(() => undefined) : await listResources();
+    if (retryTransient && isTransientFailure(list)) list = await listResources();
     requireStatus(list, 200, "List owner resource sets");
     requireJsonMediaType(list, "List owner resource sets");
     const body = await fixtureJson(list, "List owner resource sets");
@@ -1916,6 +1918,8 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     for (const id of body) pendingDeletions.delete(id);
     return body;
   }
+
+  const cleanupIds = () => ids({ retryTransient: true });
 
   async function inspect(id, options) {
     const response = await send("get", itemPath(id), options);
@@ -1958,7 +1962,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     return { response, serverError };
   }
 
-  async function confirmDeletion(id, response, checkInventory) {
+  async function confirmDeletion(id, response, inventory) {
     const operation = "Read resource set after DELETE with the owner's PAT";
     requireStatus(response, 404, operation);
     requireJsonMediaType(response, operation);
@@ -1967,7 +1971,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
       throw new Error("Deleted resource set read did not return its not_found error");
     }
     if (conflicts.has(id)) throw new Error(`Preserved resource set ${id} with conflicting ownership evidence`);
-    if (checkInventory && (await ids()).includes(id)) {
+    if (inventory && (await inventory()).includes(id)) {
       throw new Error("Resource set collection still contains the deleted ID");
     }
     pendingDeletions.delete(id);
@@ -1976,7 +1980,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
 
   async function verifyGone(id) {
     const { response } = await inspect(id);
-    await confirmDeletion(id, response, true);
+    await confirmDeletion(id, response, ids);
   }
 
   async function removeOwned(id) {
@@ -1987,7 +1991,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
     }
     if (before?.response.status() === 404) {
       if (pendingDeletions.has(id)) {
-        await confirmDeletion(id, before.response, true);
+        await confirmDeletion(id, before.response, cleanupIds);
         return true;
       }
       if (!tracked.has(id)) return false;
@@ -2006,7 +2010,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
         const retried = isTransientFailure(first?.response);
         const after = retried ? await inspect(id) : first;
         if (acknowledged || after.response.status() === 404) {
-          await confirmDeletion(id, after.response, !acknowledged || retried);
+          await confirmDeletion(id, after.response, !acknowledged || retried ? cleanupIds : undefined);
           return true;
         }
         requireOwned(id, after);
@@ -2056,7 +2060,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
       }
     }
     try {
-      const remaining = await ids();
+      const remaining = await cleanupIds();
       const pending = remaining.filter((id) => !attempted.has(id) || skippedAfterNotFound.has(id));
       for (const id of pending) {
         try {
@@ -2066,7 +2070,7 @@ function realmResourceSetOwner(request, realm, pat, { prepareDeletion, restoreMi
           failures.push(error.message);
         }
       }
-      const finalIds = pending.length ? await ids() : remaining;
+      const finalIds = pending.length ? await cleanupIds() : remaining;
       if (finalIds.length) throw new Error("Resource set collection remains populated");
     } catch (error) {
       complete = false;

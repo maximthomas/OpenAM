@@ -479,12 +479,11 @@ export async function readUserCommonName(adminToken, request, username) {
 }
 
 /**
- * A fixed PKCE pair. `authorizationCodeTokens` always sends the S256 challenge, so the flow works whether or
+ * An S256 PKCE pair with a fixed default verifier. `authorizationCodeTokens` always sends the challenge, so it works whether or
  * not the provider enforces PKCE. The provider's `codeVerifierEnforced` defaults to true and no fixture
  * changes it, so an authorization request without a challenge is rejected.
  */
-export async function pkce() {
-  const verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~";
+export async function pkce(verifier = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._~") {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   return { verifier, challenge: Buffer.from(digest).toString("base64url") };
 }
@@ -1645,12 +1644,15 @@ export async function withIntrospectionClient({
 }
 
 export async function withConsentClient({
-  ignoreHTTPSErrors, commonName, device = false, authenticateOwner = true,
+  ignoreHTTPSErrors, commonName, device = false, authenticateOwner = true, clientsCanSkipConsent = true,
 }, run) {
   await withRealmProvider({
     ignoreHTTPSErrors,
-    // Both embedded OpenDJ and LDAPv3ForOpenDS allow this unused fixture user attribute.
-    providerConfig: { coreOAuth2Config: { savedConsentAttribute: "postalAddress" } },
+    providerConfig: {
+      // Both embedded OpenDJ and LDAPv3ForOpenDS allow this unused fixture user attribute.
+      coreOAuth2Config: { savedConsentAttribute: "postalAddress" },
+      advancedOAuth2Config: { clientsCanSkipConsent },
+    },
   }, async (realm) => {
     await realm.bootstrapAgentService();
     const owner = authenticateOwner ? await realm.createUser({ commonName }) : undefined;

@@ -1034,7 +1034,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
 
         const previous = deletions.get(id);
         if (before === null && !listed) {
-          if ((previous && !previous.presentAfter) || !ownedIds.has(id)) {
+          if (previous?.canVerifyAbsence || !ownedIds.has(id)) {
             absentItems.add(id);
           } else if (listedIds) {
             issues.add("Previously verified registration client is missing without confirmed deletion");
@@ -1043,8 +1043,13 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
         }
         if (before === null) issues.add("Registration client GET returned HTTP 404 for a listed client");
         if (before && listed === false) issues.add("Registration client collection omitted a directly readable client");
-        if ((!before && !listed) || responseTokens.size || storedTokenIds.has(id)) continue;
-        if (previous && (previous.count >= 2 || !previous.retryable)) continue;
+        if (!before && !listed) continue;
+        if (previous) {
+          // An owned client seen after DELETE supersedes any earlier absence evidence.
+          previous.canVerifyAbsence = false;
+          if (previous.count >= 2 || !previous.retryable) continue;
+        }
+        if (responseTokens.size || storedTokenIds.has(id)) continue;
 
         let deleted;
         try {
@@ -1053,12 +1058,18 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
           // Verify the result even when the DELETE response was lost.
         }
         const retryable = isTransientFailure(deleted);
-        if (deleted && !deleted.ok() && !retryable) {
+        const acknowledged = deleted?.ok() === true;
+        const rejected = !retryable && !acknowledged;
+        if (rejected) {
           issues.add("Delete realm registration client returned HTTP " + deleted.status());
         }
         const after = await item(id);
-        deletions.set(id, { count: (previous?.count ?? 0) + 1, retryable, presentAfter: Boolean(after) });
-        if (after === null) absentItems.add(id);
+        const absentAfterDelete = !rejected && after === null;
+        deletions.set(id, {
+          count: (previous?.count ?? 0) + 1, retryable,
+          canVerifyAbsence: absentAfterDelete || (acknowledged && after === undefined),
+        });
+        if (absentAfterDelete) absentItems.add(id);
         if (after && !retryable) issues.add("Registration client is still readable after DELETE");
       }
       listedIds = await inventory();

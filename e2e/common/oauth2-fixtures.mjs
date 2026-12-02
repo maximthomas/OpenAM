@@ -608,6 +608,11 @@ function clientNames(record) {
   return [record?.[CLIENT_NAME]].flat().filter(nonemptyString).map((name) => name.replace(/^\[\d+\]=/, ""));
 }
 
+export function hasStoredRegistrationAccessToken(record) {
+  return [record?.[CLIENT_ATTR + "accessToken"]].flat().some((value) =>
+    value !== undefined && value !== null && value !== "");
+}
+
 function isTransientFailure(response) {
   const status = response?.status();
   return !response || status === 408 || status === 429 || status >= 500;
@@ -951,13 +956,22 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     requireJsonMediaType(response, operation);
     const record = await fixtureJson(response, operation);
     if (!isJsonObject(record)) throw new Error("Invalid realm registration client record");
+    rememberRegistrationClient(record, id);
     return record;
   }
 
-  function rememberRegistrationClient(record) {
-    const { ids, marker, foreignIds } = registrationAttempt;
-    const observedIds = clientNames(record).includes(marker) ? ids : foreignIds;
-    observedIds.add(record._id);
+  function rememberRegistrationClient(record, id = record._id) {
+    const { candidateIds, ownedIds, marker, foreignIds, storedTokenIds } = registrationAttempt;
+    const names = clientNames(record);
+    const ownsName = names.length === 1 && names[0] === marker;
+    if (record._id !== id || !ownsName) {
+      foreignIds.add(id);
+      if (!ownsName && nonemptyString(record._id)) foreignIds.add(record._id);
+      return;
+    }
+    candidateIds.add(id);
+    ownedIds.add(id);
+    if (hasStoredRegistrationAccessToken(record)) storedTokenIds.add(id);
   }
 
   async function listRegistrationClients({ allowUninitialized = false } = {}, get = admin.get) {
@@ -978,7 +992,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     const rows = Array.isArray(page?.result) ? page.result : [];
     const validRows = rows.filter((row) => isJsonObject(row) && nonemptyString(row._id));
     // Cleanup must account for IDs the test already saw even if later inventories omit them.
-    validRows.forEach(rememberRegistrationClient);
+    for (const row of validRows) rememberRegistrationClient(row);
     if (!isCompleteCollection(page) || validRows.length !== rows.length) {
       throw new Error("Realm registration client collection is invalid or incomplete");
     }
@@ -987,45 +1001,81 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
 
   async function removeRegistrationClients() {
     if (!registrationAttempt) return true;
-    const { ids, marker, foreignIds } = registrationAttempt;
-    const initialFailureCount = failures.length;
+    const { candidateIds, ownedIds, foreignIds, storedTokenIds, responseTokens, denied } = registrationAttempt;
+    const issues = new Set();
     const cleanupGet = (url, options) => read(() => admin.get(url, options));
-    const inventory = () => listRegistrationClients({ allowUninitialized: true }, cleanupGet).catch((error) => {
-      failures.push(error.message);
-      return undefined;
-    });
-    const initial = await inventory();
-    const listedIds = new Set(initial?.map((row) => row._id));
-    if (foreignIds.size) failures.push("Foreign realm registration client was preserved");
-
-    for (const id of ids) {
+    async function inventory() {
       try {
-        const before = await readRegistrationClient(id, cleanupGet);
-        if (foreignIds.has(id) || (before && (before._id !== id || !clientNames(before).includes(marker)))) {
-          throw new Error("Registration client with an unexpected ID or name was preserved");
-        }
-        if (before === null) {
-          if (listedIds.has(id)) throw new Error("Registration client GET returned HTTP 404 for a listed client");
-          continue;
-        }
-        if (initial && !listedIds.has(id)) failures.push("Registration client collection omitted a directly readable client");
-
-        const deleted = await admin.delete(registrationClientUrl(id), {
-          headers: adminHeaders(adminSession.token, AGENT_VERSION),
-        }).catch(() => undefined);
-        if ((await readRegistrationClient(id, cleanupGet)) !== null) {
-          throw new Error("Registration client is still readable after DELETE");
-        }
-        if (deleted && !deleted.ok() && !isTransientFailure(deleted)) {
-          failures.push("Delete realm registration client returned HTTP " + deleted.status());
-        }
+        const rows = await listRegistrationClients({ allowUninitialized: true }, cleanupGet);
+        return new Set(rows.map((row) => row._id));
       } catch (error) {
-        failures.push(error.message);
+        issues.add(error.message);
       }
     }
-    const remaining = await inventory();
-    if (remaining?.length) failures.push("Realm registration client collection is not empty after cleanup");
-    return remaining?.length === 0 && failures.length === initialFailureCount;
+    async function item(id) {
+      try {
+        return await readRegistrationClient(id, cleanupGet);
+      } catch (error) {
+        issues.add(error.message);
+      }
+    }
+
+    const deletions = new Map();
+    const absentItems = new Set();
+    let listedIds = await inventory();
+    // Subsequent inventories can reveal clients missed by the first pass or a transient DELETE failure.
+    for (let pass = 0; pass < 3; pass++) {
+      for (const id of candidateIds) {
+        const listed = listedIds?.has(id);
+        if (foreignIds.has(id) || (absentItems.has(id) && !listed)) continue;
+        absentItems.delete(id);
+        const before = await item(id);
+        if (foreignIds.has(id)) continue;
+
+        const previous = deletions.get(id);
+        if (before === null && !listed) {
+          if ((previous && !previous.presentAfter) || !ownedIds.has(id)) {
+            absentItems.add(id);
+          } else if (listedIds) {
+            issues.add("Previously verified registration client is missing without confirmed deletion");
+          }
+          continue;
+        }
+        if (before === null) issues.add("Registration client GET returned HTTP 404 for a listed client");
+        if (before && listed === false) issues.add("Registration client collection omitted a directly readable client");
+        if ((!before && !listed) || responseTokens.size || storedTokenIds.has(id)) continue;
+        if (previous && (previous.count >= 2 || !previous.retryable)) continue;
+
+        let deleted;
+        try {
+          deleted = await admin.delete(registrationClientUrl(id), { headers: adminHeaders(adminSession.token, AGENT_VERSION) });
+        } catch {
+          // Verify the result even when the DELETE response was lost.
+        }
+        const retryable = isTransientFailure(deleted);
+        if (deleted && !deleted.ok() && !retryable) {
+          issues.add("Delete realm registration client returned HTTP " + deleted.status());
+        }
+        const after = await item(id);
+        deletions.set(id, { count: (previous?.count ?? 0) + 1, retryable, presentAfter: Boolean(after) });
+        if (after === null) absentItems.add(id);
+        if (after && !retryable) issues.add("Registration client is still readable after DELETE");
+      }
+      listedIds = await inventory();
+      if (listedIds?.size === 0 && absentItems.size === candidateIds.size) break;
+    }
+
+    const ambiguousIssuance = !denied && ownedIds.size === 0;
+    const unresolvedTokens = responseTokens.size > 0 || storedTokenIds.size > 0 || ambiguousIssuance;
+    if (responseTokens.size || storedTokenIds.size) {
+      issues.add("Unexpected registration access token; verify and remove it before deleting the client or realm");
+    } else if (ambiguousIssuance) {
+      issues.add("Registration access token issuance could not be ruled out; inspect the token store before deleting the realm");
+    }
+    if (foreignIds.size) issues.add("Foreign realm registration client was preserved");
+    if (listedIds?.size) issues.add("Realm registration client collection is not empty after cleanup");
+    failures.push(...issues);
+    return listedIds?.size === 0 && absentItems.size === candidateIds.size && !foreignIds.size && !unresolvedTokens;
   }
 
   const realm = {
@@ -1040,17 +1090,18 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
     },
     trackRegistration(id, marker) {
       if (registrationAttempt) throw new Error("The realm already has a tracked registration attempt");
-      const ids = new Set([id]);
-      registrationAttempt = { ids, marker, foreignIds: new Set() };
+      const candidateIds = new Set([id]);
+      const responseTokens = new Set();
+      registrationAttempt = { id, marker, candidateIds, responseTokens, ownedIds: new Set(),
+        foreignIds: new Set(), storedTokenIds: new Set(), denied: false };
       return {
-        captureReturnedId(returnedId) {
-          if (nonemptyString(returnedId)) ids.add(returnedId);
+        captureResponse(body) {
+          if (!isJsonObject(body)) return;
+          if (nonemptyString(body.client_id)) candidateIds.add(body.client_id);
+          if (Object.hasOwn(body, "registration_access_token")) responseTokens.add(body.registration_access_token);
         },
-        async readClient(clientId) {
-          const record = await readRegistrationClient(clientId);
-          if (nonemptyString(record?._id)) rememberRegistrationClient(record);
-          return record;
-        },
+        confirmDenial() { registrationAttempt.denied = true; },
+        readClient: readRegistrationClient,
         listClients: listRegistrationClients,
       };
     },
@@ -1236,7 +1287,7 @@ export async function withRealmProvider({ ignoreHTTPSErrors, providerConfig = {}
       await remove(realmRecord);
     } else {
       failures.push("Retained test realm because dependent cleanup was not verified" +
-        (registrationAttempt ? ": " + name : ""));
+        (registrationAttempt ? `: ${name} (submitted client ID ${registrationAttempt.id}, marker ${registrationAttempt.marker})` : ""));
     }
     if (nonemptyString(adminSession.token)) await closeSession(adminSession);
     try { await admin.dispose(); } catch { failures.push("Dispose administrator context failed"); }

@@ -18,12 +18,14 @@ import { expect, test } from "@playwright/test";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { OPENAM_BASE } from "../common/openam-commons.mjs";
-import { REDIRECT_URI, unreportedRequest, withRealmProvider } from "../common/oauth2-fixtures.mjs";
+import { hasStoredRegistrationAccessToken, REDIRECT_URI, unreportedRequest, withRealmProvider }
+  from "../common/oauth2-fixtures.mjs";
 
 test.use({ trace: "off", screenshot: "off" });
 
 const CLIENT_LABEL = "com.forgerock.openam.oauth2provider.clientName";
 const CLIENT_REDIRECTS = "com.forgerock.openam.oauth2provider.redirectionURIs";
+const DENIED_RESPONSE = { error: "access_denied", error_description: "Access Token not valid" };
 
 function decodedValues(values) {
   return [values].flat().map((value) => typeof value === "string" ? value.replace(/^\[\d+\]=/, "") : value);
@@ -46,15 +48,16 @@ async function verifyFirstRegistration(ignoreHTTPSErrors, spelling, allowDynamic
     try {
       response = await request.post(realm.endpoint(spelling, "/connect/register"), {
         maxRetries: 0,
-
         data: { client_id: id, client_name: name, redirect_uris: [REDIRECT_URI] },
       });
       body = await response.json().catch(() => undefined);
-      attempt.captureReturnedId(body?.client_id);
+      attempt.captureResponse(body);
     } finally {
       await request.dispose();
     }
 
+    const exactDenial = isDeepStrictEqual(body, DENIED_RESPONSE);
+    if (!allowDynamicRegistration && response.status() === 400 && exactDenial) attempt.confirmDenial();
     expect(response.status(), "First anonymous registration POST status").toBe(allowDynamicRegistration ? 201 : 400);
     const headers = response.headers();
     const mediaType = headers["content-type"]?.split(";")[0].trim().toLowerCase();
@@ -83,13 +86,13 @@ async function verifyFirstRegistration(ignoreHTTPSErrors, spelling, allowDynamic
         "CREST item contains the registered client name").toBe(true);
       expect(isDeepStrictEqual(decodedValues(stored?.[CLIENT_REDIRECTS]), [REDIRECT_URI]),
         "CREST item contains the registered redirect URI").toBe(true);
+      expect(hasStoredRegistrationAccessToken(stored), "Stored client has no registration access token").toBe(false);
       const clients = await attempt.listClients();
       expect(clients.length, "CREST collection contains one client after registration").toBe(1);
       expect(clients[0]._id === id && isDeepStrictEqual(decodedValues(clients[0][CLIENT_LABEL]), [name]),
         "CREST collection contains the registered client ID and name").toBe(true);
     } else {
-      expect(body?.error === "access_denied", "Registration error").toBe(true);
-      expect(body?.error_description === "Access Token not valid", "Registration error description").toBe(true);
+      expect(exactDenial, "Registration denial contains only the expected error details").toBe(true);
       expect((await attempt.readClient(id)) === null, "CREST item returns HTTP 404 after denial").toBe(true);
       const clients = await attempt.listClients({ allowUninitialized: true });
       expect(clients.length, "CREST collection is empty after denial").toBe(0);

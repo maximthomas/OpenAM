@@ -211,10 +211,11 @@ public final class SOAPRPCRequestReader {
             type = StringUtils.strip(type, XML_SPACE);
             int colon = type.indexOf(':');
             String prefix = colon < 0 ? "" : type.substring(0, colon);
-            if (colon == 0 || !XSD_NS.equals(namespaces.getURI(prefix))) {
+            scalar = type.substring(colon + 1);
+            if (colon == 0 || !XSD_NS.equals(namespaces.getURI(prefix))
+                    || !("string".equals(scalar) || "int".equals(scalar) || "boolean".equals(scalar))) {
                 throw invalidArgument("Unsupported xsi:type");
             }
-            scalar = type.substring(colon + 1);
             text = new StringBuilder();
         }
 

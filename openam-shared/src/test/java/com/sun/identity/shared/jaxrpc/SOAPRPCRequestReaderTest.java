@@ -156,7 +156,7 @@ public class SOAPRPCRequestReaderTest {
             "<Arg_1 xmlns:xsd=\"urn:foreign\" i:type=\"xsd:string\"/>",
             "<Arg_1 xmlns=\"" + XMLConstants.W3C_XML_SCHEMA_NS_URI + "\" i:type=\":string\"/>",
             "<Arg_1 xmlns:r=\"http://java.sun.com/jax-rpc-ri/internal\" i:type=\"r:hashSet\"/>",
-            parameter("Arg_1", "xsd:long", "7"),
+            parameter("Arg_1", "xsd:long", "<m:extra/>"),
             "<Arg_1 xmlns:t=\"" + XMLConstants.W3C_XML_SCHEMA_NS_URI + "\" i:type=\"t:string\"/>"
                 + parameter("Arg_2", "t:string", "out of scope")
         };

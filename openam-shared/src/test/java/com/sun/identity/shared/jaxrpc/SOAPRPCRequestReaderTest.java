@@ -21,6 +21,8 @@ import static org.testng.Assert.expectThrows;
 import com.sun.identity.shared.xml.XMLUtils;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
+import java.util.Map;
 import javax.xml.XMLConstants;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
@@ -90,6 +92,8 @@ public class SOAPRPCRequestReaderTest {
         SOAPRPCDecodingException error = rejected(xml);
         assertThat(error).hasMessage("Request cannot be parsed");
         assertThat(error.getCause()).isNull();
+        assertThat(rejected(arguments("<Arg_3 i:type=\"xsd:int\">7</Wrong>")))
+            .hasMessage("Request cannot be parsed (parameter 3)");
     }
 
     public void leavesSharedParserConfigurationUntouched() throws Exception {
@@ -103,6 +107,136 @@ public class SOAPRPCRequestReaderTest {
         } finally {
             shared.setFeature(feature, original);
         }
+    }
+
+    public void decodesSparseClientScalarsAndPreservesEscapedText() throws Exception {
+        String text = " <a&b> \"q\" 'a' / é\n ";
+        SOAPRPCRequest request = decode(new SOAPClient().encodeMessage(
+            "modify", new Object[] {text, null, 7, true}));
+        assertThat(request.getPositions()).containsExactly(1, 3, 4);
+        assertThat(request.getArgument(1)).isEqualTo(text);
+        assertThat(request.getArgument(2)).isNull();
+        assertThat(request.getArgument(3)).isEqualTo(Integer.valueOf(7));
+        assertThat(request.getArgument(4)).isEqualTo(Boolean.TRUE);
+    }
+
+    public void resolvesTypeAliasesAndDefaultNamespaceInElementScope() throws Exception {
+        String schema = XMLConstants.W3C_XML_SCHEMA_NS_URI;
+        SOAPRPCRequest request = decode(arguments(
+            "<Arg_1 xmlns:xsd=\"urn:foreign\" xmlns:t=\"" + schema + "\" i:type=\"t:boolean\">1</Arg_1>"
+            + parameter("Arg_2", "xsd:int", "2")
+            + "<Arg_3 xmlns=\"" + schema + "\" i:type=\"string\">three</Arg_3>"));
+        assertThat(request.getArgument(1)).isEqualTo(Boolean.TRUE);
+        assertThat(request.getArgument(2)).isEqualTo(Integer.valueOf(2));
+        assertThat(request.getArgument(3)).isEqualTo("three");
+    }
+
+    public void decodesIntegerBoundariesBooleanFormsAndEmptyString() throws Exception {
+        SOAPRPCRequest request = decode(arguments(
+            parameter("Arg_1", "xsd:int", "\t-2147483648\n")
+            + parameter("Arg_2", "xsd:int", " +2147483647 ")
+            + parameter("Arg_3", "xsd:boolean", "\tfalse ")
+            + parameter("Arg_4", "xsd:boolean", " 0\n")
+            + parameter("Arg_5", "xsd:string", "")));
+        assertThat(request.getArgument(1)).isEqualTo(Integer.valueOf(Integer.MIN_VALUE));
+        assertThat(request.getArgument(2)).isEqualTo(Integer.valueOf(Integer.MAX_VALUE));
+        assertThat(request.getArgument(3)).isEqualTo(Boolean.FALSE);
+        assertThat(request.getArgument(4)).isEqualTo(Boolean.FALSE);
+        assertThat(request.getArgument(5)).isEqualTo("");
+    }
+
+    public void rejectsMissingOrForeignSchemaInstanceTypeAttribute() {
+        assertThat(rejected(arguments("<Arg_1/>"))).hasMessageContaining("Missing xsi:type");
+        assertThat(rejected(arguments("<Arg_1 m:type=\"xsd:string\"/>")))
+            .hasMessageContaining("Missing xsi:type");
+    }
+
+    public void rejectsUnsupportedMalformedAndOutOfScopeTypeNames() {
+        String[] unsupported = {
+            "<Arg_1 xmlns:xsd=\"urn:foreign\" i:type=\"xsd:string\"/>",
+            "<Arg_1 xmlns=\"" + XMLConstants.W3C_XML_SCHEMA_NS_URI + "\" i:type=\":string\"/>",
+            "<Arg_1 xmlns:r=\"http://java.sun.com/jax-rpc-ri/internal\" i:type=\"r:hashSet\"/>",
+            parameter("Arg_1", "xsd:long", "7"),
+            "<Arg_1 xmlns:t=\"" + XMLConstants.W3C_XML_SCHEMA_NS_URI + "\" i:type=\"t:string\"/>"
+                + parameter("Arg_2", "t:string", "out of scope")
+        };
+        for (int index = 0; index < unsupported.length; index++) {
+            int position = index == unsupported.length - 1 ? 2 : 1;
+            assertThat(rejected(arguments(unsupported[index])))
+                .hasMessage("Unsupported xsi:type (parameter " + position + ")");
+        }
+    }
+
+    public void rejectsDuplicatePositionsEvenWithDifferentElementNames() {
+        assertThat(rejected(arguments(parameter("First_1", "xsd:string", "a")
+            + parameter("Second_1", "xsd:int", "2")))).hasMessage("Duplicate parameter (parameter 1)");
+    }
+
+    public void rejectsNoncanonicalAndOverflowingPositions() {
+        for (String name : new String[] {"Arg_0", "Arg_01", "Arg_2147483648", "Arg", "Wrong-Name_1"}) {
+            assertThat(rejected(arguments(parameter(name, "xsd:string", ""))))
+                .hasMessageContaining("Invalid parameter position");
+        }
+    }
+
+    public void rejectsHrefEvenWithTypeAndInlineText() {
+        assertThat(rejected(arguments("<Arg_1 i:type=\"xsd:string\" href=\"#id\">a</Arg_1>")))
+            .hasMessageContaining("href is not supported");
+    }
+
+    public void rejectsNilAttributeEvenWithType() {
+        for (String value : new String[] {"1", "true", "false"}) {
+            assertThat(rejected(arguments("<Arg_1 i:type=\"xsd:string\" i:nil=\"" + value + "\"/>")))
+                .hasMessageContaining("xsi:nil is not supported");
+        }
+    }
+
+    public void rejectsMalformedIntegersWithoutRetainingArgumentText() {
+        String[] invalid = {"privateMarker42", "2147483648", "-2147483649", "\u0661", "7&#x1F;"};
+        for (String value : invalid) {
+            String xml = "<?xml version=\"1.1\"?>" + arguments(parameter("Arg_3", "xsd:int", value));
+            SOAPRPCDecodingException error = rejected(xml);
+            assertThat(error).hasMessage("Invalid xsd:int value (parameter 3)");
+            assertThat(error.getCause()).isNull();
+        }
+    }
+
+    public void rejectsMalformedBooleanInsteadOfCoercingToFalse() {
+        for (String value : new String[] {"TRUE", "2", ""}) {
+            assertThat(rejected(arguments(parameter("Arg_1", "xsd:boolean", value))))
+                .hasMessage("Invalid xsd:boolean value (parameter 1)");
+        }
+    }
+
+    public void rejectsNestedElementsInScalarValues() {
+        assertThat(rejected(arguments(parameter("Arg_1", "xsd:string", "a<m:extra/>b"))))
+            .hasMessage("Scalar argument contains a child element (parameter 1)");
+    }
+
+    public void decodesOutOfOrderPositionsWithoutAllocatingMissingSlots() throws Exception {
+        SOAPRPCRequest request = decode(arguments(parameter("Arg_2147483647", "xsd:int", "2")
+            + parameter("Arg_1", "xsd:string", "first")));
+        assertThat(request.getPositions()).containsExactly(1, Integer.MAX_VALUE);
+        assertThat(request.getArgument(Integer.MAX_VALUE)).isEqualTo(Integer.valueOf(2));
+        assertThat(request.getArgument(2)).isNull();
+    }
+
+    public void snapshotsArgumentsAndExposesReadOnlyPositions() {
+        Map<Integer, Object> arguments = new HashMap<>();
+        arguments.put(3, "original");
+        SOAPRPCRequest request = new SOAPRPCRequest("read", arguments);
+        arguments.clear();
+        assertThat(request.getPositions()).containsExactly(3);
+        assertThat(request.getArgument(3)).isEqualTo("original");
+        expectThrows(UnsupportedOperationException.class, () -> request.getPositions().remove(3));
+    }
+
+    private static String arguments(String contents) {
+        return envelope(body("<m:read>" + contents + "</m:read>"));
+    }
+
+    private static String parameter(String name, String type, String text) {
+        return "<" + name + " i:type=\"" + type + "\">" + text + "</" + name + ">";
     }
 
     private static String headerAtDepth(int depth) {

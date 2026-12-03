@@ -17,7 +17,10 @@ package com.sun.identity.shared.jaxrpc;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.HashMap;
 import java.util.Map;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.ParserConfigurationException;
 import javax.xml.parsers.SAXParser;
@@ -28,6 +31,7 @@ import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 import org.xml.sax.SAXParseException;
 import org.xml.sax.helpers.DefaultHandler;
+import org.xml.sax.helpers.NamespaceSupport;
 
 /** Reads SOAP 1.1 RPC requests from the client SDK. */
 public final class SOAPRPCRequestReader {
@@ -37,6 +41,10 @@ public final class SOAPRPCRequestReader {
 
     private static final String SOAP_NS = "http://schemas.xmlsoap.org/soap/envelope/";
     private static final String OPERATION_NS = "http://isp.com/wsdl";
+    private static final String XSD_NS = XMLConstants.W3C_XML_SCHEMA_NS_URI;
+    private static final String XSI_NS = XMLConstants.W3C_XML_SCHEMA_INSTANCE_NS_URI;
+    private static final Pattern PARAMETER_NAME = Pattern.compile("[A-Za-z]+_([1-9][0-9]*)");
+    private static final Pattern INTEGER = Pattern.compile("[+-]?[0-9]+");
     private static final String XML_SPACE = " \t\r\n";
 
     private SOAPRPCRequestReader() {
@@ -48,10 +56,10 @@ public final class SOAPRPCRequestReader {
             newParser().parse(new InputSource(request), handler);
         } catch (Abort e) {
             throw new SOAPRPCDecodingException(e.getMessage());
-        } catch (SAXException e) {
-            throw new SOAPRPCDecodingException("Request cannot be parsed");
-        } catch (IOException e) {
-            throw new SOAPRPCDecodingException("Request cannot be read");
+        } catch (SAXException | IOException e) {
+            String problem = e instanceof IOException ? "Request cannot be read" : "Request cannot be parsed";
+            throw new SOAPRPCDecodingException(handler.text == null ? problem
+                : problem + " (parameter " + handler.position + ")");
         }
         return handler.toRequest();
     }
@@ -89,10 +97,29 @@ public final class SOAPRPCRequestReader {
         private boolean seenBody;
         private boolean inHeader;
         private String operation;
+        private final NamespaceSupport namespaces = new NamespaceSupport();
+        private final Map<Integer, Object> arguments = new HashMap<>();
+        private boolean prefixContextPushed;
+        private int position;
+        private String scalar;
+        private StringBuilder text;
+
+        @Override
+        public void startPrefixMapping(String prefix, String uri) {
+            if (!prefixContextPushed) {
+                namespaces.pushContext();
+                prefixContextPushed = true;
+            }
+            namespaces.declarePrefix(prefix, uri);
+        }
 
         @Override
         public void startElement(String uri, String localName, String qName,
                 Attributes attributes) throws SAXException {
+            if (!prefixContextPushed) {
+                namespaces.pushContext();
+            }
+            prefixContextPushed = false;
             if (++depth > MAX_DEPTH) {
                 throw new Abort("Element depth exceeds " + MAX_DEPTH);
             }
@@ -107,8 +134,10 @@ public final class SOAPRPCRequestReader {
                     throw new Abort("Expected exactly one operation in " + OPERATION_NS);
                 }
                 operation = localName;
+            } else if (!inHeader && depth == 4) {
+                startArgument(localName, attributes);
             } else if (!inHeader) {
-                throw new Abort("Operation arguments are not supported");
+                throw invalidArgument("Scalar argument contains a child element");
             }
         }
 
@@ -124,16 +153,22 @@ public final class SOAPRPCRequestReader {
         }
 
         @Override
-        public void endElement(String uri, String localName, String qName) {
-            if (depth == 2) {
+        public void endElement(String uri, String localName, String qName) throws SAXException {
+            if (!inHeader && depth == 4) {
+                arguments.put(position, decodeArgument());
+                text = null;
+            } else if (depth == 2) {
                 inHeader = false;
             }
             depth--;
+            namespaces.popContext();
         }
 
         @Override
         public void characters(char[] characters, int start, int length) throws SAXException {
-            if (!inHeader && !StringUtils.containsOnly(new String(characters, start, length), XML_SPACE)) {
+            if (text != null) {
+                text.append(characters, start, length);
+            } else if (!inHeader && !StringUtils.containsOnly(new String(characters, start, length), XML_SPACE)) {
                 throw new Abort("Unexpected character data outside a scalar argument");
             }
         }
@@ -147,7 +182,78 @@ public final class SOAPRPCRequestReader {
             if (!seenBody || operation == null) {
                 throw new SOAPRPCDecodingException("Expected one SOAP Body with one operation");
             }
-            return new SOAPRPCRequest(operation, Map.of());
+            return new SOAPRPCRequest(operation, arguments);
+        }
+
+        private void startArgument(String localName, Attributes attributes) throws Abort {
+            Matcher name = PARAMETER_NAME.matcher(localName);
+            if (!name.matches()) {
+                throw new Abort("Invalid parameter position");
+            }
+            try {
+                position = Integer.parseInt(name.group(1));
+            } catch (NumberFormatException e) {
+                throw new Abort("Invalid parameter position");
+            }
+            if (arguments.containsKey(position)) {
+                throw invalidArgument("Duplicate parameter");
+            }
+            if (attributes.getValue("", "href") != null) {
+                throw invalidArgument("href is not supported");
+            }
+            if (attributes.getValue(XSI_NS, "nil") != null) {
+                throw invalidArgument("xsi:nil is not supported");
+            }
+            String type = attributes.getValue(XSI_NS, "type");
+            if (type == null) {
+                throw invalidArgument("Missing xsi:type");
+            }
+            type = StringUtils.strip(type, XML_SPACE);
+            int colon = type.indexOf(':');
+            String prefix = colon < 0 ? "" : type.substring(0, colon);
+            if (colon == 0 || !XSD_NS.equals(namespaces.getURI(prefix))) {
+                throw invalidArgument("Unsupported xsi:type");
+            }
+            scalar = type.substring(colon + 1);
+            text = new StringBuilder();
+        }
+
+        private Object decodeArgument() throws Abort {
+            String value = text.toString();
+            switch (scalar) {
+                case "string":
+                    return value;
+                case "int":
+                    return decodeInt(StringUtils.strip(value, XML_SPACE));
+                case "boolean":
+                    switch (StringUtils.strip(value, XML_SPACE)) {
+                        case "true":
+                        case "1":
+                            return Boolean.TRUE;
+                        case "false":
+                        case "0":
+                            return Boolean.FALSE;
+                        default:
+                            throw invalidArgument("Invalid xsd:boolean value");
+                    }
+                default:
+                    throw invalidArgument("Unsupported xsi:type");
+            }
+        }
+
+        private Integer decodeInt(String value) throws Abort {
+            if (INTEGER.matcher(value).matches()) {
+                try {
+                    return Integer.valueOf(value);
+                } catch (NumberFormatException ignored) {
+                    // A lexical integer can still exceed the int range.
+                }
+            }
+            throw invalidArgument("Invalid xsd:int value");
+        }
+
+        private Abort invalidArgument(String problem) {
+            return new Abort(problem + " (parameter " + position + ")");
         }
     }
 }

@@ -125,8 +125,14 @@ public class SOAPRPCServletTest {
     @Test
     public void retriesFailedConstructionAndCachesSuccessfulDispatcher() throws Exception {
         RetryTarget.attempts = 0;
-        SOAPRPCServlet servlet = servlet(route("Probe", RetryTarget.class));
+        SOAPRPCServlet servlet = servlet(route("Probe", RetryTarget.class) + "\n"
+                + route("Other", ProbeTarget.class));
         String envelope = SOAPRPCResponseWriter.envelopeFor(Probe.class);
+        Exchange other = new Exchange("POST", "/Other", null, "ping");
+        other.service(servlet);
+        other.assertResponse(200, "text/xml; charset=utf-8",
+                SOAPRPCResponseWriter.voidResult(envelope, "ping"));
+        assertThat(RetryTarget.attempts).isZero();
         Exchange failed = new Exchange("POST", "/Probe", null, "ping");
         failed.service(servlet);
         failed.assertResponse(500, "text/xml; charset=utf-8", SOAPRPCFaultWriter.serverFault(envelope));

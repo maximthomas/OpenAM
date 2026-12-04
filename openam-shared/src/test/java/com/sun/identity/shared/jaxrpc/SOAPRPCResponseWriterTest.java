@@ -16,6 +16,7 @@
 package com.sun.identity.shared.jaxrpc;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.catchThrowable;
 
 import java.io.IOException;
 import java.io.InputStream;
@@ -67,6 +68,51 @@ public class SOAPRPCResponseWriterTest {
         byte[] actual = SOAPRPCResponseWriter.voidResult(
                 SOAPRPCResponseWriter.envelopeFor(endpoint), "checkForLocal");
         assertMatchesRi(fixture, actual);
+    }
+
+    @DataProvider
+    public Object[][] scalarResponses() {
+        return new Object[][] {
+            {MapResultEndpoint.class, "getRootSuffix", String.class, "<a&b> \"q\" 'a' / é ✓",
+                "SMSObjectIF/getRootSuffix__resultSpecialChars"},
+            {MapResultEndpoint.class, "getRootSuffix", String.class, "",
+                "SMSObjectIF/getRootSuffix__resultEmpty"},
+            {MapResultEndpoint.class, "getRootSuffix", String.class, null,
+                "SMSObjectIF/getRootSuffix__resultNull"},
+            {MapResultEndpoint.class, "getObjectType", int.class, 42,
+                "DirectoryManagerIF/getObjectType__ok"},
+            {MapResultEndpoint.class, "entryExists", boolean.class, true,
+                "SMSObjectIF/entryExists__ok"},
+            {MapResultEndpoint.class, "entryExists", boolean.class, false,
+                "SMSObjectIF/entryExists__resultFalse"},
+            {ScalarEndpoint.class, "getAssertion", String.class, "result",
+                "FSAssertionManagerIF/getAssertion__ok"}
+        };
+    }
+
+    @Test(dataProvider = "scalarResponses")
+    public void scalarResponseMatchesRi(Class<?> endpoint, String operation, Class<?> returnType,
+            Object value, String fixture) throws IOException, SOAPRPCEncodingException {
+        byte[] actual = SOAPRPCResponseWriter.result(
+                SOAPRPCResponseWriter.envelopeFor(endpoint), operation, returnType, value);
+        assertMatchesRi(fixture, actual);
+    }
+
+    @Test
+    public void rejectsUnsupportedOrMismatchedResultTypes() {
+        String envelope = SOAPRPCResponseWriter.envelopeFor(ScalarEndpoint.class);
+        assertThat(catchThrowable(() -> SOAPRPCResponseWriter.result(
+                envelope, "getObjectType", long.class, 42L)))
+                .isExactlyInstanceOf(SOAPRPCEncodingException.class);
+        assertThat(catchThrowable(() -> SOAPRPCResponseWriter.result(
+                envelope, "entryExists", boolean.class, null)))
+                .isExactlyInstanceOf(SOAPRPCEncodingException.class);
+        assertThat(catchThrowable(() -> SOAPRPCResponseWriter.result(
+                envelope, "getObjectType", int.class, "sentinel-value")))
+                .isExactlyInstanceOf(SOAPRPCEncodingException.class)
+                .hasMessageContaining("int")
+                .hasMessageContaining("java.lang.String")
+                .hasMessageNotContaining("sentinel-value");
     }
 
     private static void assertMatchesRi(String fixture, byte[] actual) throws IOException {

@@ -112,7 +112,7 @@ public final class SOAPRPCFaultWriter {
                 if (value != null) {
                     String id = "ID" + ++arrayCount;
                     xml.append('<').append(field.name).append(" href=\"#").append(id).append("\"/>");
-                    appendArray(arrays, id, (Object[]) value, field.kind == Kind.STRING_ARRAY);
+                    appendArray(arrays, id, (Object[]) value, field.kind == Kind.STRING_ARRAY, envelope);
                 }
                 break;
             }
@@ -176,7 +176,7 @@ public final class SOAPRPCFaultWriter {
         }
     }
 
-    private static void appendArray(StringBuilder xml, String id, Object[] items, boolean strings)
+    private static void appendArray(StringBuilder xml, String id, Object[] items, boolean strings, String envelope)
             throws SOAPRPCEncodingException {
         String name = strings ? "ns0:ArrayOfstring" : "ns0:ArrayOfanyType";
         String type = strings ? "xsd:string" : "xsd:anyType";
@@ -193,7 +193,7 @@ public final class SOAPRPCFaultWriter {
             if (strings) {
                 appendString(xml, "item", (String) item);
             } else {
-                SOAPRPCResponseWriter.appendNestedValue(xml, "item", item);
+                SOAPRPCResponseWriter.appendNestedValue(xml, "item", item, envelope);
             }
         }
         xml.append("</").append(name).append('>');

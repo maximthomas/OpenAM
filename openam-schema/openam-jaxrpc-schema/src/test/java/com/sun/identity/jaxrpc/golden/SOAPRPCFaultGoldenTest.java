@@ -37,11 +37,15 @@ import com.sun.identity.shared.jaxrpc.golden.GoldenCases;
 import com.sun.identity.sm.SMSException;
 import com.sun.identity.sm.jaxrpc.SMSObjectIF;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.ResourceBundle;
 import org.testng.annotations.AfterClass;
 import org.testng.annotations.BeforeClass;
@@ -86,6 +90,24 @@ public class SOAPRPCFaultGoldenTest {
             {FEDERATION, SecurityTokenManagerIF.class, "getSAMLAuthenticationToken__faultSecurityTokenExceptionNoArg",
                     SecurityTokenException.class}
         };
+    }
+
+    @Test
+    public void securityTokenFaultDeclaresCollectionNamespaceOnEachMessageArg() throws Exception {
+        List<String> list = new ArrayList<>(List.of("leaf"));
+        Map<String, List<String>> map = new HashMap<>(Map.of("key", list));
+        SAMLException fault = new SAMLException("amUtilMsgs", "userAlreadyExist", new Object[] {map, list});
+        byte[] actual = SOAPRPCFaultWriter.declaredFault(SOAPRPCResponseWriter.envelopeFor(SecurityTokenManagerIF.class),
+                SAMLException.class, fault);
+
+        String declaration = " xmlns:ans2=\"http://java.sun.com/jax-rpc-ri/internal\"";
+        String listAttributes = " xsi:type=\"ans2:arrayList\" enc:arrayType=\"xsd:anyType[1]\">";
+        String leaf = "<item xsi:type=\"xsd:string\">leaf</item>";
+        assertThat(new String(actual, StandardCharsets.UTF_8)).contains(
+                "<item" + declaration + " xsi:type=\"ans2:hashMap\" enc:arrayType=\"ans2:mapEntry[1]\">"
+                + "<item xsi:type=\"ans2:mapEntry\"><key xsi:type=\"xsd:string\">key</key>"
+                + "<value" + listAttributes + leaf + "</value></item></item>"
+                + "<item" + declaration + listAttributes + leaf + "</item>");
     }
 
     @Test(dataProvider = "declaredFaults")

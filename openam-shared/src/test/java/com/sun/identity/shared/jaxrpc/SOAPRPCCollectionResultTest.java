@@ -19,6 +19,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import java.io.InputStream;
+import java.util.AbstractMap;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -43,6 +44,8 @@ import java.util.Vector;
 import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
+import com.sun.identity.common.CaseInsensitiveHashMap;
+
 public class SOAPRPCCollectionResultTest {
 
     private interface CollectionEndpoint {
@@ -60,6 +63,8 @@ public class SOAPRPCCollectionResultTest {
         ordered.put("b", "2");
         ordered.put("a", Set.of("1"));
         Map<String, Object> sorted = new TreeMap<>(ordered);
+        Map<String, Object> caseInsensitive = new CaseInsensitiveHashMap<>();
+        caseInsensitive.put("Key", Set.of("v"));
         Map<String, Object> nestedValues = new LinkedHashMap<>();
         nestedValues.put("s", "str");
         nestedValues.put("set", Set.of("x"));
@@ -77,6 +82,7 @@ public class SOAPRPCCollectionResultTest {
         return new Object[][] {
             {sms + "read__resultTreeMap", Map.class, sorted},
             {sms + "read__resultLinkedHashMap", Map.class, ordered},
+            {sms + "read__resultCaseInsensitiveHashMap", Map.class, caseInsensitive},
             {sms + "read__resultUnmodifiableMap", Map.class,
                 Collections.unmodifiableMap(Map.of("k", Set.of("v")))},
             {sms + "read__resultEmptyMap", Map.class, Collections.emptyMap()},
@@ -240,6 +246,19 @@ public class SOAPRPCCollectionResultTest {
         String listStart = "<item xsi:type=\"ns1:arrayList\" enc:arrayType=\"xsd:anyType[1]\">";
         assertThat(nested("item", value)).isEqualTo(listStart.repeat(depth)
                 + "<item xsi:type=\"xsd:string\">leaf</item>" + "</item>".repeat(depth));
+    }
+
+    @Test
+    public void mapSnapshotStackOverflowIsReportedAsAnEncodingFailure() {
+        Map<String, Object> map = new AbstractMap<>() {
+            @Override
+            public Set<Entry<String, Object>> entrySet() {
+                throw new StackOverflowError();
+            }
+        };
+        assertThatThrownBy(() -> SOAPRPCResponseWriter.result(ENVELOPE, "read", Map.class, map))
+                .isExactlyInstanceOf(SOAPRPCEncodingException.class)
+                .hasMessage("Stack overflow while taking SOAP-RPC map entry snapshot");
     }
 
     private static String nested(String name, Object value) throws SOAPRPCEncodingException {

@@ -194,7 +194,12 @@ public final class SOAPRPCResponseWriter {
         String type;
         String itemType;
         if (value instanceof Map) {
-            items = ((Map<?, ?>) value).entrySet().toArray();
+            try {
+                items = ((Map<?, ?>) value).entrySet().toArray();
+            } catch (StackOverflowError error) {
+                // Some maps hash entry values while building their entry set.
+                throw new SOAPRPCEncodingException("Stack overflow while taking SOAP-RPC map entry snapshot");
+            }
             type = value instanceof TreeMap ? "ns1:treeMap" : "ns1:hashMap";
             itemType = "ns1:mapEntry";
         } else {

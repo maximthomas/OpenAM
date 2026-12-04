@@ -18,8 +18,22 @@ package com.sun.identity.shared.jaxrpc;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.lang.reflect.Method;
+import java.text.SimpleDateFormat;
+import java.util.Calendar;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.Date;
+import java.util.GregorianCalendar;
+import java.util.IdentityHashMap;
+import java.util.LinkedList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
+import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.Vector;
 
 /** Writes SOAP 1.1 RPC/encoded responses in the format recorded from the JAX-RPC RI. */
 public final class SOAPRPCResponseWriter {
@@ -90,6 +104,132 @@ public final class SOAPRPCResponseWriter {
         }
         return response.append("</ans1:").append(operation).append("Response>")
                 .append(BODY_END).toString().getBytes(UTF_8);
+    }
+
+    /**
+     * Appends one nested value using a caller-supplied XML element name.
+     * Discard the response buffer if encoding fails.
+     */
+    static void appendNestedValue(StringBuilder xml, String name, Object value)
+            throws SOAPRPCEncodingException {
+        appendNestedValue(xml, name, value, Collections.newSetFromMap(new IdentityHashMap<>()));
+    }
+
+    private static void appendNestedValue(StringBuilder xml, String name, Object value, Set<Object> active)
+            throws SOAPRPCEncodingException {
+        if (value == null) {
+            appendNil(xml, name, "xsd:anyType");
+        } else if (value instanceof String) {
+            appendScalar(xml, name, "xsd:string", escape((String) value));
+        } else if (value instanceof Integer) {
+            appendScalar(xml, name, "xsd:int", value.toString());
+        } else if (value instanceof Boolean) {
+            appendScalar(xml, name, "enc:boolean", value.toString());
+        } else if (value instanceof Long) {
+            appendScalar(xml, name, "enc:long", value.toString());
+        } else if (value instanceof Date) {
+            appendScalar(xml, name, "enc:dateTime", formatDate((Date) value));
+        } else if (value instanceof Map || value instanceof Set || value instanceof List) {
+            appendContainer(xml, name, value, active);
+        } else {
+            throw unsupportedValue(value);
+        }
+    }
+
+    private static void appendContainer(StringBuilder xml, String name, Object value, Set<Object> active)
+            throws SOAPRPCEncodingException {
+        if (!active.add(value)) {
+            throw new SOAPRPCEncodingException("Cyclic SOAP-RPC collection value");
+        }
+        try {
+            if (value instanceof Map) {
+                appendMap(xml, name, (Map<?, ?>) value, active);
+            } else {
+                appendSequence(xml, name, (Collection<?>) value, active);
+            }
+        } finally {
+            active.remove(value);
+        }
+    }
+
+    private static void appendMap(StringBuilder xml, String name, Map<?, ?> map, Set<Object> active)
+            throws SOAPRPCEncodingException {
+        Object[] entries = map.entrySet().toArray();
+        String type = map instanceof TreeMap ? "ns1:treeMap" : "ns1:hashMap";
+        if (openArray(xml, name, type, "ns1:mapEntry", entries.length)) {
+            for (Object entry : entries) {
+                Map.Entry<?, ?> pair = (Map.Entry<?, ?>) entry;
+                xml.append("<item xsi:type=\"ns1:mapEntry\">");
+                appendNestedValue(xml, "key", pair.getKey(), active);
+                appendNestedValue(xml, "value", pair.getValue(), active);
+                xml.append("</item>");
+            }
+            xml.append("</").append(name).append('>');
+        }
+    }
+
+    private static void appendSequence(StringBuilder xml, String name, Collection<?> values,
+            Set<Object> active) throws SOAPRPCEncodingException {
+        Object[] items = values.toArray();
+        if (openArray(xml, name, sequenceType(values), "xsd:anyType", items.length)) {
+            for (Object item : items) {
+                appendNestedValue(xml, "item", item, active);
+            }
+            xml.append("</").append(name).append('>');
+        }
+    }
+
+    private static String sequenceType(Collection<?> values) {
+        if (values instanceof TreeSet) {
+            return "ns1:treeSet";
+        }
+        if (values instanceof Set) {
+            return "ns1:hashSet";
+        }
+        if (values instanceof LinkedList) {
+            return "ns1:linkedList";
+        }
+        if (values instanceof Vector) {
+            return "ns1:vector";
+        }
+        return "ns1:arrayList";
+    }
+
+    private static boolean openArray(StringBuilder xml, String name, String type, String itemType, int count) {
+        xml.append('<').append(name).append(" xsi:type=\"").append(type)
+                .append("\" enc:arrayType=\"").append(itemType).append('[').append(count).append("]\"");
+        if (count == 0) {
+            xml.append("/>");
+            return false;
+        }
+        xml.append('>');
+        return true;
+    }
+
+    private static void appendScalar(StringBuilder xml, String name, String type, String text) {
+        xml.append('<').append(name).append(" xsi:type=\"").append(type).append("\">")
+                .append(text).append("</").append(name).append('>');
+    }
+
+    private static void appendNil(StringBuilder xml, String name, String type) {
+        xml.append('<').append(name).append(" xsi:type=\"").append(type).append("\" xsi:nil=\"1\"/>");
+    }
+
+    private static String formatDate(Date value) {
+        TimeZone gmt = TimeZone.getTimeZone("GMT");
+        GregorianCalendar calendar = new GregorianCalendar(gmt, Locale.US);
+        calendar.setTime(value);
+        boolean bc = calendar.get(Calendar.ERA) == GregorianCalendar.BC;
+        if (bc) {
+            calendar.set(Calendar.ERA, GregorianCalendar.AD);
+        }
+        SimpleDateFormat format = new SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US);
+        format.setTimeZone(gmt);
+        return (bc ? "-" : "") + format.format(calendar.getTime());
+    }
+
+    private static SOAPRPCEncodingException unsupportedValue(Object value) {
+        return new SOAPRPCEncodingException("Unsupported SOAP-RPC value class " + value.getClass().getName());
     }
 
     static String escape(String text) {

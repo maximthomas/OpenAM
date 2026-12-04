@@ -306,6 +306,15 @@ public class SOAPRPCRequestReaderTest {
         assertThat(request.getArgument(2)).isEqualTo(List.of("second", "first", "second"));
     }
 
+    public void ignoresSoapEncodingArrayTypeWhenDecodingListItems() throws Exception {
+        String items = parameter("item", "xsd:string", "second")
+            + parameter("item", "xsd:string", "first");
+        Object decoded = decode(arguments("<Arg_1 xmlns:enc=\"http://schemas.xmlsoap.org/soap/encoding/\""
+            + " i:type=\"r:linkedList\" enc:arrayType=\"xsd:int[0]\">" + items + "</Arg_1>")).getArgument(1);
+
+        assertThat(decoded).isExactlyInstanceOf(LinkedList.class).isEqualTo(List.of("second", "first"));
+    }
+
     public void rejectsNonStringItemsAndMapKeys() {
         for (String type : List.of("r:hashSet", "r:linkedList")) {
             assertThat(rejected(arguments(parameter("Arg_1", type,

@@ -75,6 +75,8 @@ public class SOAPRPCResponseWriterTest {
         return new Object[][] {
             {MapResultEndpoint.class, "getRootSuffix", String.class, "<a&b> \"q\" 'a' / é ✓",
                 "SMSObjectIF/getRootSuffix__resultSpecialChars"},
+            {MapResultEndpoint.class, "getRootSuffix", String.class, " a\r\n\tb ",
+                "SMSObjectIF/getRootSuffix__resultWhitespace"},
             {MapResultEndpoint.class, "getRootSuffix", String.class, "",
                 "SMSObjectIF/getRootSuffix__resultEmpty"},
             {MapResultEndpoint.class, "getRootSuffix", String.class, null,

@@ -18,6 +18,7 @@ package com.sun.identity.shared.jaxrpc;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import java.io.InputStream;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Calendar;
@@ -26,17 +27,106 @@ import java.util.Date;
 import java.util.GregorianCalendar;
 import java.util.Hashtable;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.Stack;
 import java.util.TimeZone;
+import java.util.TreeMap;
+import java.util.TreeSet;
+import java.util.Vector;
 
+import org.testng.annotations.DataProvider;
 import org.testng.annotations.Test;
 
 public class SOAPRPCCollectionResultTest {
+
+    private interface CollectionEndpoint {
+        Map<?, ?> read();
+    }
+
+    private static final String ENVELOPE = SOAPRPCResponseWriter.envelopeFor(CollectionEndpoint.class);
+    private static final String FIXTURES = "/com/sun/identity/jaxrpc/golden/collection-results/";
+
+    @DataProvider
+    public Object[][] riCollectionResults() {
+        String sms = "SMSObjectIF/";
+        String directory = "DirectoryManagerIF/";
+        Map<String, Object> ordered = new LinkedHashMap<>();
+        ordered.put("b", "2");
+        ordered.put("a", Set.of("1"));
+        Map<String, Object> sorted = new TreeMap<>(ordered);
+        Map<String, Object> nestedValues = new LinkedHashMap<>();
+        nestedValues.put("s", "str");
+        nestedValues.put("set", Set.of("x"));
+        nestedValues.put("tree", new TreeSet<>(Set.of("t")));
+        nestedValues.put("list", new LinkedList<>(List.of("z")));
+        nestedValues.put("map", Map.of("in", Set.of("y")));
+        Map<String, Object> nestedScalars = new LinkedHashMap<>();
+        nestedScalars.put("b", true);
+        nestedScalars.put("v", new Vector<>(List.of("v")));
+        nestedScalars.put("i", 7);
+        nestedScalars.put("al", new ArrayList<>(List.of("a")));
+        nestedScalars.put("lg", 7L);
+        nestedScalars.put("n", null);
+        List<String> reversed = List.of("b", "a");
+        return new Object[][] {
+            {sms + "read__resultTreeMap", Map.class, sorted},
+            {sms + "read__resultLinkedHashMap", Map.class, ordered},
+            {sms + "read__resultUnmodifiableMap", Map.class,
+                Collections.unmodifiableMap(Map.of("k", Set.of("v")))},
+            {sms + "read__resultEmptyMap", Map.class, Collections.emptyMap()},
+            {sms + "read__resultNull", Map.class, null},
+            {sms + "read__resultNestedValues", Map.class, nestedValues},
+            {sms + "read__resultNestedScalars", Map.class, nestedScalars},
+            {sms + "read__resultNestedUnmodifiableList", Map.class,
+                Map.of("ul", Collections.unmodifiableList(new LinkedList<>(List.of("u"))))},
+            {sms + "read__resultNestedDate", Map.class, Map.of("d", new Date(0L))},
+            {sms + "subEntries__resultTreeSet", Set.class, new TreeSet<>(reversed)},
+            {sms + "subEntries__resultLinkedHashSet", Set.class, new LinkedHashSet<>(reversed)},
+            {sms + "subEntries__resultEmptySet", Set.class, Collections.emptySet()},
+            {sms + "subEntries__resultNull", Set.class, null},
+            {directory + "getGroupFilterAndScope__ok", LinkedList.class, new LinkedList<>(List.of("l1", "l2"))},
+            {directory + "getGroupFilterAndScope__resultNull", LinkedList.class, null}
+        };
+    }
+
+    @Test(dataProvider = "riCollectionResults")
+    public void collectionResultMatchesRi(String fixture, Class<?> returnType, Object value) throws Exception {
+        String operation = fixture.substring(fixture.indexOf('/') + 1, fixture.indexOf("__"));
+        String path = FIXTURES + fixture + ".response.xml";
+        try (InputStream expected = getClass().getResourceAsStream(path)) {
+            assertThat(expected).as(path).isNotNull();
+            assertThat(SOAPRPCResponseWriter.result(ENVELOPE, operation, returnType, value))
+                    .as(path).containsExactly(expected.readAllBytes());
+        }
+    }
+
+    @Test
+    public void unsupportedValuesFailAtTheResultEntryPoint() {
+        assertThatThrownBy(() -> SOAPRPCResponseWriter.result(
+                ENVELOPE, "getAttributesByteValues1", Map.class, Map.of("k", new byte[][] {{1, 2}})))
+                .isExactlyInstanceOf(SOAPRPCEncodingException.class)
+                .hasMessage("Unsupported SOAP-RPC value class [[B");
+        for (Object value : List.of(7L, new Date(0L), new ArrayDeque<>())) {
+            assertThatThrownBy(() -> SOAPRPCResponseWriter.result(ENVELOPE, "read", Object.class, value))
+                    .isExactlyInstanceOf(SOAPRPCEncodingException.class)
+                    .hasMessage("Unsupported SOAP-RPC value class " + value.getClass().getName());
+        }
+    }
+
+    @Test
+    public void undeclaredNullFormsAreRejected() {
+        for (Class<?> type : List.of(boolean.class, Object.class, List.class)) {
+            assertThatThrownBy(() -> SOAPRPCResponseWriter.result(ENVELOPE, "read", type, null))
+                    .isExactlyInstanceOf(SOAPRPCEncodingException.class)
+                    .hasMessage("Unsupported SOAP-RPC null result for declared type " + type.getName());
+        }
+    }
 
     @Test
     public void nestedScalarsAndNilUseRiTypes() throws SOAPRPCEncodingException {

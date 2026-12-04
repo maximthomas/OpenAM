@@ -75,35 +75,62 @@ public final class SOAPRPCResponseWriter {
     }
 
     /**
-     * Writes a scalar response using the declared endpoint return type and its reflected value.
+     * Writes a result using the RI wire format for its value and declared null type.
      *
-     * @throws SOAPRPCEncodingException if the type or value has no supported scalar encoding
+     * @throws SOAPRPCEncodingException if the result cannot be encoded
      */
     public static byte[] result(String envelope, String operation, Class<?> returnType,
             Object value) throws SOAPRPCEncodingException {
-        String wireType;
-        if (returnType == String.class && (value == null || value instanceof String)) {
-            wireType = "xsd:string";
-        } else if (returnType == int.class && value instanceof Integer) {
-            wireType = "xsd:int";
-        } else if (returnType == boolean.class && value instanceof Boolean) {
-            wireType = "xsd:boolean";
-        } else {
-            String valueType = value == null ? "null" : value.getClass().getTypeName();
-            throw new SOAPRPCEncodingException("Unsupported SOAP-RPC result for "
-                    + returnType.getTypeName() + " with value type " + valueType);
-        }
-
-        StringBuilder response = responseStart(envelope, operation)
-                .append("><result xsi:type=\"").append(wireType).append('"');
+        StringBuilder xml = responseStart(envelope, operation).append('>');
         if (value == null) {
-            response.append(" xsi:nil=\"1\"/>");
+            appendNullResult(xml, returnType);
         } else {
-            String text = value instanceof String ? escape((String) value) : value.toString();
-            response.append('>').append(text).append("</result>");
+            validateScalarResult(returnType, value);
+            if (value instanceof Boolean) {
+                appendScalar(xml, "result", "xsd:boolean", value.toString());
+            } else if (value instanceof String || value instanceof Integer
+                    || value instanceof Map || value instanceof Set || value instanceof List) {
+                appendNestedValue(xml, "result", value);
+            } else {
+                throw unsupportedValue(value);
+            }
         }
-        return response.append("</ans1:").append(operation).append("Response>")
+        return xml.append("</ans1:").append(operation).append("Response>")
                 .append(BODY_END).toString().getBytes(UTF_8);
+    }
+
+    private static void validateScalarResult(Class<?> returnType, Object value)
+            throws SOAPRPCEncodingException {
+        Class<?> scalarType = null;
+        if (value instanceof String) {
+            scalarType = String.class;
+        } else if (value instanceof Integer) {
+            scalarType = int.class;
+        } else if (value instanceof Boolean) {
+            scalarType = boolean.class;
+        }
+        if (returnType != scalarType && (scalarType != null
+                || returnType == String.class || returnType == int.class || returnType == boolean.class)) {
+            String declaredType = returnType == null ? "null" : returnType.getTypeName();
+            throw new SOAPRPCEncodingException("Unsupported SOAP-RPC result for "
+                    + declaredType + " with value type " + value.getClass().getTypeName());
+        }
+    }
+
+    private static void appendNullResult(StringBuilder xml, Class<?> returnType)
+            throws SOAPRPCEncodingException {
+        if (returnType == String.class) {
+            appendNil(xml, "result", "xsd:string");
+        } else if (returnType == Map.class) {
+            appendNil(xml, "result", "ns1:map");
+        } else if (returnType == Set.class) {
+            appendNil(xml, "result", "ns1:set");
+        } else if (returnType == LinkedList.class) {
+            xml.append("<result xsi:type=\"ns1:linkedList\" enc:arrayType=\"xsd:anyType[0]\" xsi:nil=\"1\"/>");
+        } else {
+            throw new SOAPRPCEncodingException("Unsupported SOAP-RPC null result for declared type "
+                    + (returnType == null ? "null" : returnType.getName()));
+        }
     }
 
     /**

@@ -230,6 +230,18 @@ public class SOAPRPCCollectionResultTest {
                         + subtree + subtree + "</item>");
     }
 
+    @Test
+    public void deeplyNestedListsAreEncoded() throws SOAPRPCEncodingException {
+        int depth = 10_000;
+        Object value = "leaf";
+        for (int i = 0; i < depth; i++) {
+            value = Collections.singletonList(value);
+        }
+        String listStart = "<item xsi:type=\"ns1:arrayList\" enc:arrayType=\"xsd:anyType[1]\">";
+        assertThat(nested("item", value)).isEqualTo(listStart.repeat(depth)
+                + "<item xsi:type=\"xsd:string\">leaf</item>" + "</item>".repeat(depth));
+    }
+
     private static String nested(String name, Object value) throws SOAPRPCEncodingException {
         StringBuilder xml = new StringBuilder();
         SOAPRPCResponseWriter.appendNestedValue(xml, name, value);

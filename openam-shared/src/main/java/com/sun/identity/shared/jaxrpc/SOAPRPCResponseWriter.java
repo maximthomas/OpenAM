@@ -19,10 +19,12 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 import java.lang.reflect.Method;
 import java.text.SimpleDateFormat;
+import java.util.ArrayDeque;
 import java.util.Calendar;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.Date;
+import java.util.Deque;
 import java.util.GregorianCalendar;
 import java.util.IdentityHashMap;
 import java.util.LinkedList;
@@ -139,10 +141,29 @@ public final class SOAPRPCResponseWriter {
      */
     static void appendNestedValue(StringBuilder xml, String name, Object value)
             throws SOAPRPCEncodingException {
-        appendNestedValue(xml, name, value, Collections.newSetFromMap(new IdentityHashMap<>()));
+        Set<Object> active = Collections.newSetFromMap(new IdentityHashMap<>());
+        Container root = appendValue(xml, name, value, active);
+        if (root == null) {
+            return;
+        }
+
+        Deque<Container> containers = new ArrayDeque<>();
+        containers.push(root);
+        while (!containers.isEmpty()) {
+            Container current = containers.peek();
+            if (current.index == current.items.length) {
+                xml.append("</").append(current.name).append('>');
+                active.remove(containers.pop().value);
+            } else {
+                Container child = current.appendNextPart(xml, active);
+                if (child != null) {
+                    containers.push(child);
+                }
+            }
+        }
     }
 
-    private static void appendNestedValue(StringBuilder xml, String name, Object value, Set<Object> active)
+    private static Container appendValue(StringBuilder xml, String name, Object value, Set<Object> active)
             throws SOAPRPCEncodingException {
         if (value == null) {
             appendNil(xml, name, "xsd:anyType");
@@ -157,52 +178,74 @@ public final class SOAPRPCResponseWriter {
         } else if (value instanceof Date) {
             appendScalar(xml, name, "enc:dateTime", formatDate((Date) value));
         } else if (value instanceof Map || value instanceof Set || value instanceof List) {
-            appendContainer(xml, name, value, active);
+            return openContainer(xml, name, value, active);
         } else {
             throw unsupportedValue(value);
         }
+        return null;
     }
 
-    private static void appendContainer(StringBuilder xml, String name, Object value, Set<Object> active)
+    private static Container openContainer(StringBuilder xml, String name, Object value, Set<Object> active)
             throws SOAPRPCEncodingException {
         if (!active.add(value)) {
             throw new SOAPRPCEncodingException("Cyclic SOAP-RPC collection value");
         }
-        try {
-            if (value instanceof Map) {
-                appendMap(xml, name, (Map<?, ?>) value, active);
-            } else {
-                appendSequence(xml, name, (Collection<?>) value, active);
-            }
-        } finally {
-            active.remove(value);
+        Object[] items;
+        String type;
+        String itemType;
+        if (value instanceof Map) {
+            items = ((Map<?, ?>) value).entrySet().toArray();
+            type = value instanceof TreeMap ? "ns1:treeMap" : "ns1:hashMap";
+            itemType = "ns1:mapEntry";
+        } else {
+            Collection<?> values = (Collection<?>) value;
+            items = values.toArray();
+            type = sequenceType(values);
+            itemType = "xsd:anyType";
         }
+        if (openArray(xml, name, type, itemType, items.length)) {
+            return new Container(name, value, items);
+        }
+        active.remove(value);
+        return null;
     }
 
-    private static void appendMap(StringBuilder xml, String name, Map<?, ?> map, Set<Object> active)
-            throws SOAPRPCEncodingException {
-        Object[] entries = map.entrySet().toArray();
-        String type = map instanceof TreeMap ? "ns1:treeMap" : "ns1:hashMap";
-        if (openArray(xml, name, type, "ns1:mapEntry", entries.length)) {
-            for (Object entry : entries) {
-                Map.Entry<?, ?> pair = (Map.Entry<?, ?>) entry;
-                xml.append("<item xsi:type=\"ns1:mapEntry\">");
-                appendNestedValue(xml, "key", pair.getKey(), active);
-                appendNestedValue(xml, "value", pair.getValue(), active);
-                xml.append("</item>");
-            }
-            xml.append("</").append(name).append('>');
-        }
+    private enum MapEntryPart {
+        KEY, VALUE, END
     }
 
-    private static void appendSequence(StringBuilder xml, String name, Collection<?> values,
-            Set<Object> active) throws SOAPRPCEncodingException {
-        Object[] items = values.toArray();
-        if (openArray(xml, name, sequenceType(values), "xsd:anyType", items.length)) {
-            for (Object item : items) {
-                appendNestedValue(xml, "item", item, active);
+    private static final class Container {
+        private final String name;
+        private final Object value;
+        private final Object[] items;
+        private int index;
+        private MapEntryPart part = MapEntryPart.KEY;
+
+        private Container(String name, Object value, Object[] items) {
+            this.name = name;
+            this.value = value;
+            this.items = items;
+        }
+
+        private Container appendNextPart(StringBuilder xml, Set<Object> active) throws SOAPRPCEncodingException {
+            if (!(value instanceof Map)) {
+                return appendValue(xml, "item", items[index++], active);
             }
-            xml.append("</").append(name).append('>');
+            Map.Entry<?, ?> entry = (Map.Entry<?, ?>) items[index];
+            switch (part) {
+                case KEY:
+                    xml.append("<item xsi:type=\"ns1:mapEntry\">");
+                    part = MapEntryPart.VALUE;
+                    return appendValue(xml, "key", entry.getKey(), active);
+                case VALUE:
+                    part = MapEntryPart.END;
+                    return appendValue(xml, "value", entry.getValue(), active);
+                default:
+                    xml.append("</item>");
+                    part = MapEntryPart.KEY;
+                    index++;
+                    return null;
+            }
         }
     }
 

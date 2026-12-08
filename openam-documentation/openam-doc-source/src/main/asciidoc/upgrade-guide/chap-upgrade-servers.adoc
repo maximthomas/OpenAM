@@ -36,7 +36,7 @@ endif::[]
 ====
 The seven SOAP 1.1 RPC/encoded endpoints now run on `SOAPRPCServlet`. The document/literal endpoint at `/identityservices/IdentityServices` continues to use the JAX-RPC reference implementation (RI).
 
-If you maintain a custom WAR, copy the `jaxrpc`, `AssertionManagerServlet`, `FSAssertionManagerServlet`, and `SecurityTokenManagerServlet` definitions from the new `WEB-INF/web.xml`, including each `endpoints` init parameter. If you maintain a custom `WEB-INF/jaxrpc-ri-runtime.xml`, retain only its complete `IdentityServices` entry.
+If you maintain a custom WAR, copy the `jaxrpc`, `AssertionManagerServlet`, `FSAssertionManagerServlet`, and `SecurityTokenManagerServlet` definitions from the new `WEB-INF/web.xml`, including each `endpoints` init parameter. In a custom `WEB-INF/jaxrpc-ri-runtime.xml`, remove the seven migrated OpenAM endpoint entries and retain the complete `IdentityServices` entry. Keep any separate RI endpoints that your deployment adds.
 
 * A plain GET to one of the seven RPC/encoded endpoints returns HTTP 200. A GET with `?WSDL` returns HTTP 404.
 * An undeclared server error returns HTTP 500 with an `env:Server` SOAP fault whose fault string is `Internal Server Error`.

@@ -20,8 +20,6 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
-env:
-  OPENAM_CLIENTSDK_RI_REVISION: 895547258debc5e09851d7f7d555e7bf7c6256f3
 jobs:
   build-maven:
     permissions:
@@ -40,12 +38,6 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
-        # Characterization PRs exercise their test code on the pinned RI build.
-        ref: ${{ matrix.os == 'ubuntu-latest' && matrix.java == '11' &&
-          (github.base_ref == 'features/characterize-client-sdk-e2e' ||
-          github.ref == 'refs/heads/features/characterize-client-sdk-e2e' ||
-          startsWith(github.ref, 'refs/heads/features/characterize-client-sdk-e2e-stage-')) &&
-          env.OPENAM_CLIENTSDK_RI_REVISION || github.sha }}
         fetch-depth: 0
         submodules: recursive
     - name: Java ${{ matrix.Java }} (${{ matrix.os }})
@@ -132,14 +124,21 @@ jobs:
         shell: bash
         working-directory: ${{ runner.temp }}
         run: |
+          revision_file="$RUNNER_TEMP/openam-build/openam-server/target/build-revision.txt"
+          if ! war_revision=$(cat "$revision_file") || [[ ! "$war_revision" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Ubuntu/JDK 11 artifact is missing a valid OpenAM source revision"
+            exit 1
+          fi
+          if [[ "$war_revision" != "$GITHUB_SHA" ]]; then
+            echo "::error::Ubuntu/JDK 11 artifact revision $war_revision does not match workflow revision $GITHUB_SHA"
+            exit 1
+          fi
           sdk_dir="$RUNNER_TEMP/openam-clientsdk"
           mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
             -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
             -DoutputDirectory="$sdk_dir/support"
           python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
             "$RUNNER_TEMP/openam-build" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
-          war_revision=$(cat "$RUNNER_TEMP/openam-build/openam-server/target/build-revision.txt")
-          [[ "$war_revision" =~ ^[0-9a-f]{40}$ ]]
           current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
           current_sha=$(jq -er .current.sha256 "$sdk_dir/artifacts.json")
           war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")

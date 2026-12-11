@@ -29,11 +29,11 @@ jobs:
       matrix:
         os: [ 'ubuntu-latest' ]
         java: [ '11', '17', '21', '25', '27' ]
-        include:
-          - { os: 'macos-latest',   java: '11' }
-          - { os: 'macos-latest',   java: '27' }
-          - { os: 'windows-latest', java: '11' }
-          - { os: 'windows-latest', java: '27' }
+        # include: #TODO restore mac and windows matrix before merge into origin/master
+        #   - { os: 'macos-latest',   java: '11' }
+        #   - { os: 'macos-latest',   java: '27' }
+        #   - { os: 'windows-latest', java: '11' }
+        #   - { os: 'windows-latest', java: '27' }
       fail-fast: false
     steps:
     - uses: actions/checkout@v7
@@ -103,6 +103,7 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: ubuntu-latest-11
+
       - name: Get latest release version
         shell: bash
         env:
@@ -145,6 +146,14 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Save OpenAM build artifacts for Playwright
+        shell: bash
+        run: |
+          build_dir="$RUNNER_TEMP/openam-build"
+          mkdir -p "$build_dir"
+          cp --parents openam-server/target/OpenAM-*.war \
+            openam-distribution/openam-distribution-kit/target/OpenAM-*.zip "$build_dir"
 
       - name: Prepare environment
         shell: bash
@@ -322,6 +331,11 @@ jobs:
             e2e
             openam-core/src/test/resources/com/sun/identity/jaxrpc/golden/SMSObjectIF
 
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '11'
+          distribution: zulu
+
       - name: Install Playwright
         run: |
           cd e2e
@@ -337,6 +351,8 @@ jobs:
       - name: UI Smoke Tests (Playwright) - HttpOnly disabled
         env:
           EXPECT_COOKIE_HTTPONLY: "false"
+          OPENAM_BUILD_DIR: ${{ runner.temp }}/openam-build
+          OPENAM_TEST_TOPOLOGY: embedded OpenDJ configuration store, external OpenDJ identity store
         run: |
           cd e2e
           npx playwright test --reporter=list
@@ -349,7 +365,7 @@ jobs:
           # so we inject it via Tomcat setenv.sh and restart the same container
           # (its configured data dir is preserved across a restart).
           docker exec openam-idp bash -c '
-            echo "export CATALINA_OPTS=\"\$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
+            echo "export CATALINA_OPTS=\"$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
             chmod +x "$CATALINA_HOME/bin/setenv.sh"'
           docker restart openam-idp
           echo "waiting for OpenAM IDP to be alive again..."

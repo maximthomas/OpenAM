@@ -84,13 +84,13 @@ async function ensureLoggedOut(token) {
 function sdkPaths() {
   const { CLIENTSDK_CURRENT_JAR: current, CLIENTSDK_CURRENT_SHA256: currentSha256,
     CLIENTSDK_SERVLET_API_JAR: servletApi, OPENAM_WAR_REVISION: warRevision,
-    OPENAM_DEPLOYED_WAR_SHA256: warSha256 } = process.env;
+    OPENAM_WAR_SHA256: warSha256 } = process.env;
   if (!current || !currentSha256 || !servletApi || !rootSuffix?.trim()) {
     throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_CURRENT_SHA256, " +
       "CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
   }
   if (!/^[a-f0-9]{64}$/.test(warSha256 ?? "") || !/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
-    throw new Error("Set OPENAM_DEPLOYED_WAR_SHA256 and OPENAM_WAR_REVISION after verifying the deployed WAR");
+    throw new Error("Set OPENAM_WAR_SHA256 and OPENAM_WAR_REVISION from the OpenAM build artifact");
   }
   if (!statSync(servletApi, { throwIfNoEntry: false })?.isFile()) {
     throw new Error("Client SDK artifact preparation failed: Jakarta Servlet API JAR is missing");
@@ -188,7 +188,7 @@ async function runScenario(rejectRead, info) {
   const artifacts = sdkPaths();
   const report = {
     sdk: artifacts.metadata,
-    warSha256: process.env.OPENAM_DEPLOYED_WAR_SHA256,
+    warSha256: process.env.OPENAM_WAR_SHA256,
     warRevision: process.env.OPENAM_WAR_REVISION,
     testRevision: process.env.GITHUB_SHA ?? process.env.OPENAM_TEST_REVISION,
     topology: process.env.OPENAM_TEST_TOPOLOGY ?? "embedded OpenDJ",

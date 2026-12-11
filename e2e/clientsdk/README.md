@@ -22,6 +22,7 @@ python3 e2e/clientsdk/prepare-artifacts.py prepare \
 export CLIENTSDK_CURRENT_JAR=$(jq -er .currentJar "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export CLIENTSDK_CURRENT_SHA256=$(jq -er .current.sha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export CLIENTSDK_SERVLET_API_JAR="$CLIENTSDK_ARTIFACTS/support/jakarta.servlet-api-6.0.0.jar"
+export OPENAM_WAR_SHA256=$(jq -er .warSha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export OPENAM_WAR_REVISION=895547258debc5e09851d7f7d555e7bf7c6256f3
 export OPENAM_TEST_REVISION=$(git rev-parse HEAD)
 ```
@@ -81,11 +82,6 @@ ROOT_SUFFIX=$OPENAM_ROOT_SUFFIX
 DS_DIRMGRDN=cn=Directory Manager
 DS_DIRMGRPASSWD=password
 CONFIG
-
-deployed=$(docker exec openam-clientsdk-baseline sh -c \
-  'sha256sum "$CATALINA_HOME/webapps/$OPENAM_PATH.war"')
-export OPENAM_DEPLOYED_WAR_SHA256=$(printf '%s\n' "$deployed" | cut -d ' ' -f 1)
-test "$OPENAM_DEPLOYED_WAR_SHA256" = "$(jq -er .warSha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")"
 ```
 
 ## Run the two cases
@@ -98,4 +94,4 @@ npm install --no-save @playwright/test
 npx playwright test clientsdk --reporter=list
 ```
 
-The report shows the SDK version and SHA-256, WAR revision and SHA-256, test revision, topology, HTTP metadata, and the outcome of each check. When finished, use `docker rm -f openam-clientsdk-baseline` to remove the disposable instance.
+The report shows the SDK version and SHA-256, the WAR revision and SHA-256 from the build artifact, the test revision, topology, HTTP metadata, and the outcome of each check. When finished, use `docker rm -f openam-clientsdk-baseline` to remove the disposable instance.

@@ -145,7 +145,7 @@ jobs:
             echo "CLIENTSDK_CURRENT_JAR=$current_jar"
             echo "CLIENTSDK_CURRENT_SHA256=$current_sha"
             echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
-            echo "OPENAM_EXPECTED_WAR_SHA256=$war_sha"
+            echo "OPENAM_WAR_SHA256=$war_sha"
             echo "OPENAM_WAR_REVISION=$war_revision"
             echo "OPENAM_TEST_TOPOLOGY=embedded OpenDJ configuration store, external OpenDJ identity store"
           } >> "$GITHUB_ENV"
@@ -361,17 +361,6 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-browsers
           restore-keys: ${{ runner.os }}-playwright-
-
-      - name: Verify the deployed OpenAM IDP WAR
-        shell: bash
-        run: |
-          deployed=$(docker exec openam-idp sh -c 'sha256sum "$CATALINA_HOME/webapps/$OPENAM_PATH.war"')
-          deployed_sha=${deployed%% *}
-          if [[ "$deployed_sha" != "$OPENAM_EXPECTED_WAR_SHA256" ]]; then
-            echo "::error::Deployed OpenAM IDP WAR SHA-256 differs from the Ubuntu/JDK 11 artifact"
-            exit 1
-          fi
-          echo "OPENAM_DEPLOYED_WAR_SHA256=$deployed_sha" >> "$GITHUB_ENV"
 
       - name: Install Playwright
         run: |

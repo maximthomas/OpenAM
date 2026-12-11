@@ -20,6 +20,8 @@ on:
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+env:
+  OPENAM_CLIENTSDK_RI_REVISION: 895547258debc5e09851d7f7d555e7bf7c6256f3
 jobs:
   build-maven:
     permissions:
@@ -38,6 +40,12 @@ jobs:
     steps:
     - uses: actions/checkout@v7
       with:
+        # Characterization PRs exercise their test code on the pinned RI build.
+        ref: ${{ matrix.os == 'ubuntu-latest' && matrix.java == '11' &&
+          (github.base_ref == 'features/characterize-client-sdk-e2e' ||
+          github.ref == 'refs/heads/features/characterize-client-sdk-e2e' ||
+          startsWith(github.ref, 'refs/heads/features/characterize-client-sdk-e2e-stage-')) &&
+          env.OPENAM_CLIENTSDK_RI_REVISION || github.sha }}
         fetch-depth: 0
         submodules: recursive
     - name: Java ${{ matrix.Java }} (${{ matrix.os }})
@@ -70,6 +78,9 @@ jobs:
       run: |
         python3 -m unittest discover -s openam-documentation -p 'test_*.py'
         python3 openam-documentation/check-how-to-links.py
+    - name: Record packaged source revision
+      if: matrix.os == 'ubuntu-latest' && matrix.java == '11'
+      run: git rev-parse HEAD > openam-server/target/build-revision.txt
     - name: Upload artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -82,6 +93,7 @@ jobs:
           openam-distribution/openam-distribution-ssoadmintools/target/*.zip
           openam-console/target/*.war
           openam-server/target/*.war
+          openam-server/target/build-revision.txt
           openam-server-only/target/*.war
           openam-distribution/openam-distribution-docker/Dockerfile*
   build-docker:
@@ -99,10 +111,49 @@ jobs:
         ports:
           - 5000:5000
     steps:
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            e2e
+            openam-core/src/test/resources/com/sun/identity/jaxrpc/golden/SMSObjectIF
+
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '11'
+          distribution: zulu
+
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           name: ubuntu-latest-11
+          path: ${{ runner.temp }}/openam-build
+
+      - name: Prepare Client SDK artifacts
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          sdk_dir="$RUNNER_TEMP/openam-clientsdk"
+          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+            -Dartifact=org.openidentityplatform.openam:openam-clientsdk:16.1.4:jar \
+            -DoutputDirectory="$sdk_dir/released"
+          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+            -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
+            -DoutputDirectory="$sdk_dir/support"
+          python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
+            "$RUNNER_TEMP/openam-build" "$sdk_dir/released" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
+          war_revision=$(cat "$RUNNER_TEMP/openam-build/openam-server/target/build-revision.txt")
+          [[ "$war_revision" =~ ^[0-9a-f]{40}$ ]]
+          current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
+          released_jar=$(jq -er .releasedJar "$sdk_dir/artifacts.json")
+          war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")
+          {
+            echo "CLIENTSDK_CURRENT_JAR=$current_jar"
+            echo "CLIENTSDK_RELEASED_JAR=$released_jar"
+            echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
+            echo "OPENAM_EXPECTED_WAR_SHA256=$war_sha"
+            echo "OPENAM_WAR_REVISION=$war_revision"
+            echo "OPENAM_TEST_TOPOLOGY=embedded OpenDJ configuration store, external OpenDJ identity store"
+          } >> "$GITHUB_ENV"
       - name: Get latest release version
         shell: bash
         env:
@@ -132,13 +183,14 @@ jobs:
           driver-opts: network=host
       - name: Prepare Dockerfile
         shell: bash
+        working-directory: ${{ runner.temp }}/openam-build
         run: sed -i -E '/^#COPY openam-(server|distribution)\//s/^#//' ./openam-distribution/openam-distribution-docker/Dockerfile
       - name: Build image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         continue-on-error: true
         with:
-          context: .
-          file: ./openam-distribution/openam-distribution-docker/Dockerfile
+          context: ${{ runner.temp }}/openam-build
+          file: ${{ runner.temp }}/openam-build/openam-distribution/openam-distribution-docker/Dockerfile
           build-args: |
             VERSION=${{ env.release_version }}
           platforms: linux/amd64, linux/arm64, linux/ppc64le, linux/s390x
@@ -316,11 +368,16 @@ jobs:
           key: ${{ runner.os }}-playwright-browsers
           restore-keys: ${{ runner.os }}-playwright-
 
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            e2e
-            openam-core/src/test/resources/com/sun/identity/jaxrpc/golden/SMSObjectIF
+      - name: Verify the deployed OpenAM IDP WAR
+        shell: bash
+        run: |
+          deployed=$(docker exec openam-idp sh -c 'sha256sum "$CATALINA_HOME/webapps/$OPENAM_PATH.war"')
+          deployed_sha=${deployed%% *}
+          if [[ "$deployed_sha" != "$OPENAM_EXPECTED_WAR_SHA256" ]]; then
+            echo "::error::Deployed OpenAM IDP WAR SHA-256 differs from the Ubuntu/JDK 11 artifact"
+            exit 1
+          fi
+          echo "OPENAM_DEPLOYED_WAR_SHA256=$deployed_sha" >> "$GITHUB_ENV"
 
       - name: Install Playwright
         run: |
@@ -349,7 +406,7 @@ jobs:
           # so we inject it via Tomcat setenv.sh and restart the same container
           # (its configured data dir is preserved across a restart).
           docker exec openam-idp bash -c '
-            echo "export CATALINA_OPTS=\"\$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
+            echo "export CATALINA_OPTS=\"$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
             chmod +x "$CATALINA_HOME/bin/setenv.sh"'
           docker restart openam-idp
           echo "waiting for OpenAM IDP to be alive again..."

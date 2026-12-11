@@ -64,13 +64,15 @@ def released_metadata(path):
     return metadata
 
 
-def verify(current, released):
+def verify(current, released, expected_current_sha256):
     metadata = {
         "current": jar_metadata(current, "Current SDK"),
         "released": released_metadata(released),
     }
-    if current.samefile(released):
-        raise ValueError("Current and released SDK paths must select separate files")
+    if metadata["current"]["sha256"] == metadata["released"]["sha256"]:
+        raise ValueError("Current and released SDKs must have different SHA-256 digests")
+    if metadata["current"]["sha256"] != expected_current_sha256:
+        raise ValueError("Current SDK: SHA-256 does not match the JAR in the distribution ZIP")
     return metadata
 
 
@@ -95,6 +97,9 @@ def prepare(build, releases, output):
                    if Path(member.filename).parent == Path("openam")
                    and Path(member.filename).match("ClientSDK-*.jar")), "Current SDK in distribution ZIP")
 
+        with distribution.open(sdk) as source:
+            expected_current_sha256 = sha256(source)
+
         output.mkdir(parents=True, exist_ok=True)
         current_jar = output / Path(sdk.filename).name
         released_jar = output / RELEASED_FILENAME
@@ -102,7 +107,7 @@ def prepare(build, releases, output):
             shutil.copyfileobj(source, target)
         shutil.copyfile(released, released_jar)
 
-    return {**verify(current_jar, released_jar), "warSha256": war_digest,
+    return {**verify(current_jar, released_jar, expected_current_sha256), "warSha256": war_digest,
             "currentJar": str(current_jar.resolve()), "releasedJar": str(released_jar.resolve())}
 
 
@@ -115,13 +120,14 @@ def main():
     verification = commands.add_parser("verify")
     verification.add_argument("current", type=Path)
     verification.add_argument("released", type=Path)
+    verification.add_argument("expected_current_sha256")
 
     args = parser.parse_args()
     try:
         if args.command == "prepare":
             result = prepare(args.build, args.releases, args.output)
         else:
-            result = verify(args.current, args.released)
+            result = verify(args.current, args.released, args.expected_current_sha256)
     except (OSError, ValueError, zipfile.BadZipFile) as failure:
         sys.exit(f"Client SDK artifact preparation failed: {failure}")
     print(json.dumps(result))

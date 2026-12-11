@@ -23,13 +23,14 @@ python3 e2e/clientsdk/prepare-artifacts.py prepare \
   > "$CLIENTSDK_ARTIFACTS/artifacts.json"
 
 export CLIENTSDK_CURRENT_JAR=$(jq -er .currentJar "$CLIENTSDK_ARTIFACTS/artifacts.json")
+export CLIENTSDK_CURRENT_SHA256=$(jq -er .current.sha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export CLIENTSDK_RELEASED_JAR=$(jq -er .releasedJar "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export CLIENTSDK_SERVLET_API_JAR="$CLIENTSDK_ARTIFACTS/support/jakarta.servlet-api-6.0.0.jar"
 export OPENAM_WAR_REVISION=895547258debc5e09851d7f7d555e7bf7c6256f3
 export OPENAM_TEST_REVISION=$(git rev-parse HEAD)
 ```
 
-`CLIENTSDK_CURRENT_JAR` points to the `openam/ClientSDK-<version>.jar` from the distribution ZIP. `CLIENTSDK_RELEASED_JAR` points to `openam-clientsdk-16.1.4.jar` from Maven Central. The SDK signatures reference Jakarta Servlet API, so both clients also use the JDK 11-compatible Servlet API JAR. Artifact preparation also checks that the standalone WAR matches the WAR in the ZIP.
+`CLIENTSDK_CURRENT_JAR` points to the `openam/ClientSDK-<version>.jar` from the distribution ZIP. `CLIENTSDK_RELEASED_JAR` points to `openam-clientsdk-16.1.4.jar` from Maven Central. The SDK signatures reference Jakarta Servlet API, so both clients also use the JDK 11-compatible Servlet API JAR. Artifact preparation checks that the standalone WAR and extracted current SDK match their entries in the ZIP. Before starting a JVM, the suite checks the current SDK against `CLIENTSDK_CURRENT_SHA256` from preparation and requires the two SDK JARs to have different SHA-256 digests.
 
 ## Start a single OpenAM container
 

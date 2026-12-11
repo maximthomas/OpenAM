@@ -82,11 +82,12 @@ async function ensureLoggedOut(token) {
 }
 
 function sdkPaths() {
-  const { CLIENTSDK_CURRENT_JAR: current, CLIENTSDK_RELEASED_JAR: released,
-    CLIENTSDK_SERVLET_API_JAR: servletApi, OPENAM_WAR_REVISION: warRevision,
-    OPENAM_DEPLOYED_WAR_SHA256: warSha256 } = process.env;
-  if (!current || !released || !servletApi || !rootSuffix?.trim()) {
-    throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_RELEASED_JAR, CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
+  const { CLIENTSDK_CURRENT_JAR: current, CLIENTSDK_CURRENT_SHA256: currentSha256,
+    CLIENTSDK_RELEASED_JAR: released, CLIENTSDK_SERVLET_API_JAR: servletApi,
+    OPENAM_WAR_REVISION: warRevision, OPENAM_DEPLOYED_WAR_SHA256: warSha256 } = process.env;
+  if (!current || !currentSha256 || !released || !servletApi || !rootSuffix?.trim()) {
+    throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_CURRENT_SHA256, CLIENTSDK_RELEASED_JAR, " +
+      "CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
   }
   if (!/^[a-f0-9]{64}$/.test(warSha256 ?? "") || !/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
     throw new Error("Set OPENAM_DEPLOYED_WAR_SHA256 and OPENAM_WAR_REVISION after verifying the deployed WAR");
@@ -95,7 +96,7 @@ function sdkPaths() {
     throw new Error("Client SDK artifact preparation failed: Jakarta Servlet API JAR is missing");
   }
   try {
-    const metadata = JSON.parse(execFileSync("python3", [verifier, "verify", current, released],
+    const metadata = JSON.parse(execFileSync("python3", [verifier, "verify", current, released, currentSha256],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
     return { current: resolve(current), released: resolve(released), servletApi: resolve(servletApi), metadata };
   } catch (failure) {

@@ -90,7 +90,7 @@ function sdkPaths() {
       "CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
   }
   if (!/^[a-f0-9]{64}$/.test(warSha256 ?? "") || !/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
-    throw new Error("Set OPENAM_WAR_SHA256 and OPENAM_WAR_REVISION from the OpenAM build artifact");
+    throw new Error("Set OPENAM_WAR_SHA256 and OPENAM_WAR_REVISION for the OpenAM build under test");
   }
   if (!statSync(servletApi, { throwIfNoEntry: false })?.isFile()) {
     throw new Error("Client SDK artifact preparation failed: Jakarta Servlet API JAR is missing");

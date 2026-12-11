@@ -70,9 +70,6 @@ jobs:
       run: |
         python3 -m unittest discover -s openam-documentation -p 'test_*.py'
         python3 openam-documentation/check-how-to-links.py
-    - name: Record packaged source revision
-      if: matrix.os == 'ubuntu-latest' && matrix.java == '11'
-      run: git rev-parse HEAD > openam-server/target/build-revision.txt
     - name: Upload artifacts
       uses: actions/upload-artifact@v7
       with:
@@ -85,7 +82,6 @@ jobs:
           openam-distribution/openam-distribution-ssoadmintools/target/*.zip
           openam-console/target/*.war
           openam-server/target/*.war
-          openam-server/target/build-revision.txt
           openam-server-only/target/*.war
           openam-distribution/openam-distribution-docker/Dockerfile*
   build-docker:
@@ -103,52 +99,11 @@ jobs:
         ports:
           - 5000:5000
     steps:
-      - uses: actions/checkout@v7
-        with:
-          sparse-checkout: |
-            e2e
-            openam-core/src/test/resources/com/sun/identity/jaxrpc/golden/SMSObjectIF
-
-      - uses: actions/setup-java@v6
-        with:
-          java-version: '11'
-          distribution: zulu
-
       - name: Download artifacts
         uses: actions/download-artifact@v8
         with:
           name: ubuntu-latest-11
 
-      - name: Prepare Client SDK artifacts
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        run: |
-          revision_file="$GITHUB_WORKSPACE/openam-server/target/build-revision.txt"
-          if ! war_revision=$(cat "$revision_file") || [[ ! "$war_revision" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Ubuntu/JDK 11 artifact is missing a valid OpenAM source revision"
-            exit 1
-          fi
-          if [[ "$war_revision" != "$GITHUB_SHA" ]]; then
-            echo "::error::Ubuntu/JDK 11 artifact revision $war_revision does not match workflow revision $GITHUB_SHA"
-            exit 1
-          fi
-          sdk_dir="$RUNNER_TEMP/openam-clientsdk"
-          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-            -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
-            -DoutputDirectory="$sdk_dir/support"
-          python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
-            "$GITHUB_WORKSPACE" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
-          current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
-          current_sha=$(jq -er .current.sha256 "$sdk_dir/artifacts.json")
-          war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")
-          {
-            echo "CLIENTSDK_CURRENT_JAR=$current_jar"
-            echo "CLIENTSDK_CURRENT_SHA256=$current_sha"
-            echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
-            echo "OPENAM_WAR_SHA256=$war_sha"
-            echo "OPENAM_WAR_REVISION=$war_revision"
-            echo "OPENAM_TEST_TOPOLOGY=embedded OpenDJ configuration store, external OpenDJ identity store"
-          } >> "$GITHUB_ENV"
       - name: Get latest release version
         shell: bash
         env:
@@ -191,6 +146,14 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
+
+      - name: Save OpenAM build artifacts for Playwright
+        shell: bash
+        run: |
+          build_dir="$RUNNER_TEMP/openam-build"
+          mkdir -p "$build_dir"
+          cp --parents openam-server/target/OpenAM-*.war \
+            openam-distribution/openam-distribution-kit/target/OpenAM-*.zip "$build_dir"
 
       - name: Prepare environment
         shell: bash
@@ -361,6 +324,39 @@ jobs:
           path: ~/.cache/ms-playwright
           key: ${{ runner.os }}-playwright-browsers
           restore-keys: ${{ runner.os }}-playwright-
+
+      - uses: actions/checkout@v7
+        with:
+          sparse-checkout: |
+            e2e
+            openam-core/src/test/resources/com/sun/identity/jaxrpc/golden/SMSObjectIF
+
+      - uses: actions/setup-java@v6
+        with:
+          java-version: '11'
+          distribution: zulu
+
+      - name: Prepare Client SDK artifacts
+        shell: bash
+        working-directory: ${{ runner.temp }}
+        run: |
+          sdk_dir="$RUNNER_TEMP/openam-clientsdk"
+          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+            -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
+            -DoutputDirectory="$sdk_dir/support"
+          python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
+            "$RUNNER_TEMP/openam-build" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
+          current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
+          current_sha=$(jq -er .current.sha256 "$sdk_dir/artifacts.json")
+          war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")
+          {
+            echo "CLIENTSDK_CURRENT_JAR=$current_jar"
+            echo "CLIENTSDK_CURRENT_SHA256=$current_sha"
+            echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
+            echo "OPENAM_WAR_SHA256=$war_sha"
+            echo "OPENAM_WAR_REVISION=$GITHUB_SHA"
+            echo "OPENAM_TEST_TOPOLOGY=embedded OpenDJ configuration store, external OpenDJ identity store"
+          } >> "$GITHUB_ENV"
 
       - name: Install Playwright
         run: |

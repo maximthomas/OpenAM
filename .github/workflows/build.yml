@@ -336,28 +336,6 @@ jobs:
           java-version: '11'
           distribution: zulu
 
-      - name: Prepare Client SDK artifacts
-        shell: bash
-        working-directory: ${{ runner.temp }}
-        run: |
-          sdk_dir="$RUNNER_TEMP/openam-clientsdk"
-          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-            -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
-            -DoutputDirectory="$sdk_dir/support"
-          python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
-            "$RUNNER_TEMP/openam-build" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
-          current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
-          current_sha=$(jq -er .current.sha256 "$sdk_dir/artifacts.json")
-          war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")
-          {
-            echo "CLIENTSDK_CURRENT_JAR=$current_jar"
-            echo "CLIENTSDK_CURRENT_SHA256=$current_sha"
-            echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
-            echo "OPENAM_WAR_SHA256=$war_sha"
-            echo "OPENAM_WAR_REVISION=$GITHUB_SHA"
-            echo "OPENAM_TEST_TOPOLOGY=embedded OpenDJ configuration store, external OpenDJ identity store"
-          } >> "$GITHUB_ENV"
-
       - name: Install Playwright
         run: |
           cd e2e
@@ -373,6 +351,8 @@ jobs:
       - name: UI Smoke Tests (Playwright) - HttpOnly disabled
         env:
           EXPECT_COOKIE_HTTPONLY: "false"
+          OPENAM_BUILD_DIR: ${{ runner.temp }}/openam-build
+          OPENAM_TEST_TOPOLOGY: embedded OpenDJ configuration store, external OpenDJ identity store
         run: |
           cd e2e
           npx playwright test --reporter=list

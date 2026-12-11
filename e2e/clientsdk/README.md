@@ -2,32 +2,18 @@
 
 The suite runs the Client SDK from the OpenAM distribution in a fresh JDK 11 process for each case. The first case reads the saved configuration of a disposable realm through the SOAP address returned by the Naming Service. The second rejects that exact read after validating the session. Both verify on the server that the session is invalid after logout.
 
-## Prepare the artifacts
+## Select the build artifacts
 
-Use the WAR and distribution ZIP from the same Ubuntu/JDK 11 build. The JAX-RPC RI baseline is OpenAM revision `895547258debc5e09851d7f7d555e7bf7c6256f3` from [Build 48723725100](https://github.com/OpenIdentityPlatform/OpenAM/actions/runs/48723725100/artifacts/16491904003). Extract the artifact with its directory structure intact. Run these commands from the OpenAM checkout root with JDK 11, Maven, Python 3, and jq available.
+Use the WAR and distribution ZIP from the same Ubuntu/JDK 11 build. The JAX-RPC RI baseline is OpenAM revision `895547258debc5e09851d7f7d555e7bf7c6256f3` from [Build 48723725100](https://github.com/OpenIdentityPlatform/OpenAM/actions/runs/48723725100/artifacts/16491904003). Extract the artifact with its directory structure intact. Run these commands from the OpenAM checkout root.
 
 ```sh
 export OPENAM_BUILD_DIR=/absolute/path/to/ubuntu-latest-11
 export CLIENTSDK_ARTIFACTS=$(mktemp -d)
-(
-  cd "$CLIENTSDK_ARTIFACTS"
-  mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-    -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
-    -DoutputDirectory="$CLIENTSDK_ARTIFACTS/support"
-)
-python3 e2e/clientsdk/prepare-artifacts.py prepare \
-  "$OPENAM_BUILD_DIR" "$CLIENTSDK_ARTIFACTS/prepared" \
-  > "$CLIENTSDK_ARTIFACTS/artifacts.json"
-
-export CLIENTSDK_CURRENT_JAR=$(jq -er .currentJar "$CLIENTSDK_ARTIFACTS/artifacts.json")
-export CLIENTSDK_CURRENT_SHA256=$(jq -er .current.sha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")
-export CLIENTSDK_SERVLET_API_JAR="$CLIENTSDK_ARTIFACTS/support/jakarta.servlet-api-6.0.0.jar"
-export OPENAM_WAR_SHA256=$(jq -er .warSha256 "$CLIENTSDK_ARTIFACTS/artifacts.json")
 export OPENAM_WAR_REVISION=895547258debc5e09851d7f7d555e7bf7c6256f3
 export OPENAM_TEST_REVISION=$(git rev-parse HEAD)
 ```
 
-`CLIENTSDK_CURRENT_JAR` points to the extracted `openam/ClientSDK-<version>.jar`. For a different build, set `OPENAM_WAR_REVISION` to its source revision. Artifact preparation checks that the standalone WAR and extracted SDK match their entries in the ZIP. Before starting a JVM, Playwright checks the SDK against `CLIENTSDK_CURRENT_SHA256` from preparation. The SDK also needs the JDK 11-compatible Jakarta Servlet API JAR on its classpath.
+For a different build, set `OPENAM_WAR_REVISION` to its source revision. In CI, `OPENAM_BUILD_DIR` points to the current workflow's preserved artifacts, and the report takes the WAR and test revisions from `GITHUB_SHA`.
 
 ## Start a single OpenAM container
 
@@ -86,7 +72,9 @@ CONFIG
 
 ## Run the two cases
 
-Run from `e2e/` with JDK 11 in `JAVA_HOME` or on `PATH`. Install `@playwright/test` if the checkout has no npm dependencies.
+Run from `e2e/` with Bash, Maven, Python 3, jq and JDK 11 available. Set `JAVA_HOME` to JDK 11 or put its `java` on `PATH`. Install `@playwright/test` if the checkout has no npm dependencies.
+
+Before either case starts, Playwright runs `prepare-artifacts.sh` in both local runs and CI. The script checks the standalone WAR against the distribution ZIP, extracts and verifies `openam/ClientSDK-<version>.jar`, and obtains the Jakarta Servlet API JAR with Maven. Playwright shares the prepared paths and checksums across the two cases in the same worker and removes the temporary artifacts when the worker finishes.
 
 ```sh
 cd e2e

@@ -14,24 +14,54 @@
  * Copyright 2026 3A Systems, LLC.
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { statSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { expect, test } from "@playwright/test";
 import { ADMIN_PASS, ADMIN_USER, OPENAM_BASE, getAdminToken } from "../common/openam-commons.mjs";
 import { startSdkProxy } from "./sdk-proxy.mjs";
 
 const source = fileURLToPath(new URL("./ReadConfig.java", import.meta.url));
-const verifier = fileURLToPath(new URL("./prepare-artifacts.py", import.meta.url));
+const prepareArtifacts = fileURLToPath(new URL("./prepare-artifacts.sh", import.meta.url));
+const execFileAsync = promisify(execFile);
 const realms = "/json/global-config/realms";
 const rootSuffix = process.env.OPENAM_ROOT_SUFFIX;
+const warRevision = process.env.GITHUB_SHA ?? process.env.OPENAM_WAR_REVISION;
+
+let artifactsDirectory;
+let artifacts;
 
 test.use({ trace: "off", screenshot: "off", video: "off" });
+
+test.beforeAll(async () => {
+  const buildDirectory = process.env.OPENAM_BUILD_DIR;
+  if (!buildDirectory?.trim() || !rootSuffix?.trim()) {
+    throw new Error("Set OPENAM_BUILD_DIR and OPENAM_ROOT_SUFFIX");
+  }
+  if (!/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
+    throw new Error("Set OPENAM_WAR_REVISION for the OpenAM build under test");
+  }
+  artifactsDirectory = await mkdtemp(join(tmpdir(), "openam-clientsdk-artifacts-"));
+  try {
+    const { stdout } = await execFileAsync("bash",
+      [prepareArtifacts, resolve(buildDirectory), artifactsDirectory],
+      { timeout: 150_000 });
+    artifacts = JSON.parse(stdout);
+  } catch (failure) {
+    const message = failure.stderr?.trim();
+    throw new Error(message?.startsWith("Client SDK artifact preparation failed:")
+      ? message : "Client SDK artifact preparation could not run");
+  }
+});
+
+test.afterAll(async () => {
+  if (artifactsDirectory) await rm(artifactsDirectory, { recursive: true, force: true });
+});
 
 async function request(path, method, headers = {}, data) {
   try {
@@ -79,31 +109,6 @@ async function ensureLoggedOut(token) {
   if (await sessionIdentity(token) === null) return;
   await body(await sessionRequest(token, "logout"), "Fallback session logout");
   if (await sessionIdentity(token) !== null) throw new Error("Fallback session logout left a valid session");
-}
-
-function sdkPaths() {
-  const { CLIENTSDK_CURRENT_JAR: current, CLIENTSDK_CURRENT_SHA256: currentSha256,
-    CLIENTSDK_SERVLET_API_JAR: servletApi, OPENAM_WAR_REVISION: warRevision,
-    OPENAM_WAR_SHA256: warSha256 } = process.env;
-  if (!current || !currentSha256 || !servletApi || !rootSuffix?.trim()) {
-    throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_CURRENT_SHA256, " +
-      "CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
-  }
-  if (!/^[a-f0-9]{64}$/.test(warSha256 ?? "") || !/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
-    throw new Error("Set OPENAM_WAR_SHA256 and OPENAM_WAR_REVISION for the OpenAM build under test");
-  }
-  if (!statSync(servletApi, { throwIfNoEntry: false })?.isFile()) {
-    throw new Error("Client SDK artifact preparation failed: Jakarta Servlet API JAR is missing");
-  }
-  try {
-    const metadata = JSON.parse(execFileSync("python3", [verifier, "verify", current, currentSha256],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-    return { sdkJar: resolve(current), servletApi: resolve(servletApi), metadata };
-  } catch (failure) {
-    const message = failure.stderr?.trim();
-    throw new Error(message?.startsWith("Client SDK artifact preparation failed:")
-      ? message : "Client SDK artifact verification could not run");
-  }
 }
 
 function clientProperties(directory) {
@@ -181,15 +186,14 @@ async function runClient(classpath, realm, value, proxy, report) {
   }
 }
 
-async function runScenario(rejectRead, info) {
+async function runScenario(artifacts, rejectRead, info) {
   if (new URL(OPENAM_BASE).protocol !== "http:") {
     throw new Error("The Client SDK test proxy requires an HTTP OpenAM test instance");
   }
-  const artifacts = sdkPaths();
   const report = {
-    sdk: artifacts.metadata,
-    warSha256: process.env.OPENAM_WAR_SHA256,
-    warRevision: process.env.OPENAM_WAR_REVISION,
+    sdk: artifacts.current,
+    warSha256: artifacts.warSha256,
+    warRevision,
     testRevision: process.env.GITHUB_SHA ?? process.env.OPENAM_TEST_REVISION,
     topology: process.env.OPENAM_TEST_TOPOLOGY ?? "embedded OpenDJ",
     location: process.env.GITHUB_ACTIONS === "true" ? "GitHub Actions" : "local",
@@ -221,7 +225,7 @@ async function runScenario(rejectRead, info) {
     await body(await request(config + "?_action=create", "POST", headers,
       { source: "FIXED_VALUE", fixedValue: value }), "Fixture configuration write");
     proxy = await startSdkProxy(OPENAM_BASE, targetDn, rejectRead);
-    await runClient([artifacts.sdkJar, artifacts.servletApi], realm, value, proxy, report);
+    await runClient([artifacts.currentJar, artifacts.servletApi], realm, value, proxy, report);
     if (proxy.getSession()) report.invalidAfterLogout = await sessionIdentity(proxy.getSession()) === null;
   } catch (failure) {
     errors.push(failure.message);
@@ -280,7 +284,7 @@ function expectSuccessfulRead(report) {
 for (const rejectRead of [false, true]) {
   const mode = rejectRead ? "reports targeted SOAP read failure" : "reads saved configuration over SOAP";
   test("Client SDK " + mode, async ({}, info) => {
-    const report = await runScenario(rejectRead, info);
+    const report = await runScenario(artifacts, rejectRead, info);
     expect(report, "SDK session and cleanup").toMatchObject({
       restored: true, validBeforeRead: true, logout: true, invalidAfterLogout: true,
       jvmExited: true, temporaryFilesRemoved: true, realmRemoved: true,

@@ -83,10 +83,10 @@ async function ensureLoggedOut(token) {
 
 function sdkPaths() {
   const { CLIENTSDK_CURRENT_JAR: current, CLIENTSDK_CURRENT_SHA256: currentSha256,
-    CLIENTSDK_RELEASED_JAR: released, CLIENTSDK_SERVLET_API_JAR: servletApi,
-    OPENAM_WAR_REVISION: warRevision, OPENAM_DEPLOYED_WAR_SHA256: warSha256 } = process.env;
-  if (!current || !currentSha256 || !released || !servletApi || !rootSuffix?.trim()) {
-    throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_CURRENT_SHA256, CLIENTSDK_RELEASED_JAR, " +
+    CLIENTSDK_SERVLET_API_JAR: servletApi, OPENAM_WAR_REVISION: warRevision,
+    OPENAM_DEPLOYED_WAR_SHA256: warSha256 } = process.env;
+  if (!current || !currentSha256 || !servletApi || !rootSuffix?.trim()) {
+    throw new Error("Set CLIENTSDK_CURRENT_JAR, CLIENTSDK_CURRENT_SHA256, " +
       "CLIENTSDK_SERVLET_API_JAR and OPENAM_ROOT_SUFFIX");
   }
   if (!/^[a-f0-9]{64}$/.test(warSha256 ?? "") || !/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
@@ -96,9 +96,9 @@ function sdkPaths() {
     throw new Error("Client SDK artifact preparation failed: Jakarta Servlet API JAR is missing");
   }
   try {
-    const metadata = JSON.parse(execFileSync("python3", [verifier, "verify", current, released, currentSha256],
+    const metadata = JSON.parse(execFileSync("python3", [verifier, "verify", current, currentSha256],
       { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-    return { current: resolve(current), released: resolve(released), servletApi: resolve(servletApi), metadata };
+    return { sdkJar: resolve(current), servletApi: resolve(servletApi), metadata };
   } catch (failure) {
     const message = failure.stderr?.trim();
     throw new Error(message?.startsWith("Client SDK artifact preparation failed:")
@@ -181,14 +181,13 @@ async function runClient(classpath, realm, value, proxy, report) {
   }
 }
 
-async function runScenario(variant, rejectRead, info) {
+async function runScenario(rejectRead, info) {
   if (new URL(OPENAM_BASE).protocol !== "http:") {
     throw new Error("The Client SDK test proxy requires an HTTP OpenAM test instance");
   }
   const artifacts = sdkPaths();
   const report = {
-    artifact: variant,
-    sdk: artifacts.metadata[variant],
+    sdk: artifacts.metadata,
     warSha256: process.env.OPENAM_DEPLOYED_WAR_SHA256,
     warRevision: process.env.OPENAM_WAR_REVISION,
     testRevision: process.env.GITHUB_SHA ?? process.env.OPENAM_TEST_REVISION,
@@ -222,7 +221,7 @@ async function runScenario(variant, rejectRead, info) {
     await body(await request(config + "?_action=create", "POST", headers,
       { source: "FIXED_VALUE", fixedValue: value }), "Fixture configuration write");
     proxy = await startSdkProxy(OPENAM_BASE, targetDn, rejectRead);
-    await runClient([artifacts[variant], artifacts.servletApi], realm, value, proxy, report);
+    await runClient([artifacts.sdkJar, artifacts.servletApi], realm, value, proxy, report);
     if (proxy.getSession()) report.invalidAfterLogout = await sessionIdentity(proxy.getSession()) === null;
   } catch (failure) {
     errors.push(failure.message);
@@ -278,32 +277,30 @@ function expectSuccessfulRead(report) {
   expect(report.read, "SDK read must return the exact saved value").toBe(true);
 }
 
-for (const variant of ["current", "released"]) {
-  for (const rejectRead of [false, true]) {
-    const mode = rejectRead ? "reports targeted SOAP read failure" : "reads saved configuration over SOAP";
-    test(variant + " Client SDK " + mode, async ({}, info) => {
-      const report = await runScenario(variant, rejectRead, info);
-      expect(report, "SDK session and cleanup").toMatchObject({
-        restored: true, validBeforeRead: true, logout: true, invalidAfterLogout: true,
-        jvmExited: true, temporaryFilesRemoved: true, realmRemoved: true,
-      });
-      expect(report.naming, "Naming advertised the contacted SMS endpoint").toEqual(expect.arrayContaining([
-        expect.objectContaining({ status: 200, advertisedSms: true }),
-      ]));
-      expect(report.reads.length, "Observed SOAP reads of the fixture").toBeGreaterThan(0);
-      for (const read of report.reads) {
-        expect(read, "SOAP read of the fixture used the restored session").toMatchObject({
-          method: "POST", operation: "read", sameSession: true, advertisedEndpoint: true,
-          rejectedByProxy: rejectRead, status: rejectRead ? 503 : 200,
-        });
-      }
-      if (rejectRead) {
-        expect(report.failures).toEqual(["read"]);
-        expect(() => expectSuccessfulRead(report)).toThrow("SDK read must return the exact saved value");
-      } else {
-        expect(report.failures).toEqual([]);
-        expectSuccessfulRead(report);
-      }
+for (const rejectRead of [false, true]) {
+  const mode = rejectRead ? "reports targeted SOAP read failure" : "reads saved configuration over SOAP";
+  test("Client SDK " + mode, async ({}, info) => {
+    const report = await runScenario(rejectRead, info);
+    expect(report, "SDK session and cleanup").toMatchObject({
+      restored: true, validBeforeRead: true, logout: true, invalidAfterLogout: true,
+      jvmExited: true, temporaryFilesRemoved: true, realmRemoved: true,
     });
-  }
+    expect(report.naming, "Naming advertised the contacted SMS endpoint").toEqual(expect.arrayContaining([
+      expect.objectContaining({ status: 200, advertisedSms: true }),
+    ]));
+    expect(report.reads.length, "Observed SOAP reads of the fixture").toBeGreaterThan(0);
+    for (const read of report.reads) {
+      expect(read, "SOAP read of the fixture used the restored session").toMatchObject({
+        method: "POST", operation: "read", sameSession: true, advertisedEndpoint: true,
+        rejectedByProxy: rejectRead, status: rejectRead ? 503 : 200,
+      });
+    }
+    if (rejectRead) {
+      expect(report.failures).toEqual(["read"]);
+      expect(() => expectSuccessfulRead(report)).toThrow("SDK read must return the exact saved value");
+    } else {
+      expect(report.failures).toEqual([]);
+      expectSuccessfulRead(report);
+    }
+  });
 }

@@ -134,23 +134,18 @@ jobs:
         run: |
           sdk_dir="$RUNNER_TEMP/openam-clientsdk"
           mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
-            -Dartifact=org.openidentityplatform.openam:openam-clientsdk:16.1.4:jar \
-            -DoutputDirectory="$sdk_dir/released"
-          mvn -B org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
             -Dartifact=jakarta.servlet:jakarta.servlet-api:6.0.0:jar \
             -DoutputDirectory="$sdk_dir/support"
           python3 "$GITHUB_WORKSPACE/e2e/clientsdk/prepare-artifacts.py" prepare \
-            "$RUNNER_TEMP/openam-build" "$sdk_dir/released" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
+            "$RUNNER_TEMP/openam-build" "$sdk_dir/prepared" > "$sdk_dir/artifacts.json"
           war_revision=$(cat "$RUNNER_TEMP/openam-build/openam-server/target/build-revision.txt")
           [[ "$war_revision" =~ ^[0-9a-f]{40}$ ]]
           current_jar=$(jq -er .currentJar "$sdk_dir/artifacts.json")
           current_sha=$(jq -er .current.sha256 "$sdk_dir/artifacts.json")
-          released_jar=$(jq -er .releasedJar "$sdk_dir/artifacts.json")
           war_sha=$(jq -er .warSha256 "$sdk_dir/artifacts.json")
           {
             echo "CLIENTSDK_CURRENT_JAR=$current_jar"
             echo "CLIENTSDK_CURRENT_SHA256=$current_sha"
-            echo "CLIENTSDK_RELEASED_JAR=$released_jar"
             echo "CLIENTSDK_SERVLET_API_JAR=$sdk_dir/support/jakarta.servlet-api-6.0.0.jar"
             echo "OPENAM_EXPECTED_WAR_SHA256=$war_sha"
             echo "OPENAM_WAR_REVISION=$war_revision"

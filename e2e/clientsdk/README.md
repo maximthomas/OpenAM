@@ -13,7 +13,7 @@ export OPENAM_WAR_REVISION=895547258debc5e09851d7f7d555e7bf7c6256f3
 export OPENAM_TEST_REVISION=$(git rev-parse HEAD)
 ```
 
-For a different build, set `OPENAM_WAR_REVISION` to its source revision. In CI, `OPENAM_BUILD_DIR` points to the current workflow's preserved artifacts, and the report takes the WAR and test revisions from `GITHUB_SHA`.
+For a different build, set `OPENAM_WAR_REVISION` to its source revision. In CI, `Download artifacts` extracts `ubuntu-latest-11` into `$GITHUB_WORKSPACE`. After the image build, the workflow checks out the tests and SOAP fixtures into `playwright-src/` and runs Playwright from `playwright-src/e2e`. The SDK suite reads the original WAR and distribution ZIP from `$GITHUB_WORKSPACE` through `OPENAM_BUILD_DIR` and reports `GITHUB_SHA` for both revisions.
 
 ## Start a single OpenAM container
 

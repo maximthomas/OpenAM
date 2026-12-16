@@ -241,6 +241,10 @@ async function runScenario(artifacts, rejectRead, info) {
       report.naming = proxy.naming;
       report.reads = proxy.reads;
       await proxy.close();
+      if (report.naming.length && !report.naming.some(call => call.status === 200 && call.advertisedSms)) {
+        report.failures.unshift("naming");
+        errors.push("Naming Service did not advertise the expected SMS endpoint");
+      }
     }
     if (sdkSession && !report.invalidAfterLogout) {
       try {

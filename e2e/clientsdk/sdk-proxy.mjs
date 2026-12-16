@@ -116,6 +116,10 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
         return;
       }
 
+      if (url.pathname === namingPath) {
+        observation = { method: request.method, path: url.pathname, advertisedSms: false };
+        naming.push(observation);
+      }
       const body = await messageBody(request);
       if (request.method === "POST" && url.pathname === smsPath) {
         const { token, dn } = readArguments(body);
@@ -147,8 +151,7 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
       if (url.pathname === namingPath) {
         const discovered = status === 200 ? smsEndpoint(responseBody, upstream, basePath) : undefined;
         if (discovered) advertisedEndpoint = discovered;
-        naming.push({ method: request.method, path: url.pathname, status,
-          advertisedSms: discovered === upstream.origin + smsPath });
+        observation.advertisedSms = discovered === upstream.origin + smsPath;
       }
       const responseHeaders = headersForForwarding(upstreamResponse.headers);
       responseHeaders["content-length"] = responseBody.length;

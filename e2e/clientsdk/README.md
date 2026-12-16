@@ -74,7 +74,7 @@ CONFIG
 
 Run from `e2e/` with Bash, Maven, Python 3, jq and JDK 11 available. Set `JAVA_HOME` to JDK 11 or put its `java` on `PATH`. Install `@playwright/test` if the checkout has no npm dependencies.
 
-Before either case starts, Playwright runs `prepare-artifacts.sh` in both local runs and CI. The script checks the standalone WAR against the distribution ZIP and extracts `openam/ClientSDK-<version>.jar`. The WAR, ZIP and JAR filenames and the SDK manifest must agree on the version. The script also obtains the Jakarta Servlet API JAR with Maven. Playwright shares the prepared paths and checksums across the two cases in the same worker and removes the temporary artifacts when the worker finishes.
+Before either case starts, Playwright runs `prepare-artifacts.sh` in both local runs and CI. The script checks the standalone WAR against the distribution ZIP and extracts `openam/ClientSDK-<version>.jar`. The WAR, ZIP and JAR filenames and the SDK manifest must agree on the version. To distinguish builds of the same version, the script compares `Revision` and `Build-Time` in the SDK manifest with those in `WEB-INF/lib/openam-core-<version>.jar` inside the WAR. The script also obtains the Jakarta Servlet API JAR with Maven. Playwright shares the prepared paths and checksums across the two cases in the same worker and removes the temporary artifacts when the worker finishes.
 
 ```sh
 cd e2e

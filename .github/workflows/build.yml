@@ -357,7 +357,7 @@ jobs:
           # so we inject it via Tomcat setenv.sh and restart the same container
           # (its configured data dir is preserved across a restart).
           docker exec openam-idp bash -c '
-            echo "export CATALINA_OPTS=\"$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
+            echo "export CATALINA_OPTS=\"\$CATALINA_OPTS -Dcom.sun.identity.cookie.httponly=true\"" > "$CATALINA_HOME/bin/setenv.sh"
             chmod +x "$CATALINA_HOME/bin/setenv.sh"'
           docker restart openam-idp
           echo "waiting for OpenAM IDP to be alive again..."

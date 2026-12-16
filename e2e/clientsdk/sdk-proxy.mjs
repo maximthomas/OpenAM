@@ -96,6 +96,7 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
   let advertisedEndpoint;
 
   const server = createServer(async (request, response) => {
+    let observation;
     try {
       if (request.method === "POST" && request.url === registrationPath) {
         const token = (await messageBody(request, 4096)).toString("utf8");
@@ -116,7 +117,6 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
       }
 
       const body = await messageBody(request);
-      let observation;
       if (request.method === "POST" && url.pathname === smsPath) {
         const { token, dn } = readArguments(body);
         if (validBeforeRead && dn?.toLowerCase() === "o=am_jaxrpc_version" && token && token !== session) {
@@ -131,7 +131,6 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
           };
           reads.push(observation);
           if (rejectRead && validBeforeRead && observation.sameSession && observation.advertisedEndpoint) {
-            observation.status = 503;
             observation.rejectedByProxy = true;
             response.writeHead(503).end();
             return;
@@ -144,7 +143,6 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
       if (body.length) headers["content-length"] = body.length;
       const upstreamResponse = await requestOpenAm(url, request.method, headers, body);
       const status = upstreamResponse.statusCode;
-      if (observation) observation.status = status;
       const responseBody = await messageBody(upstreamResponse);
       if (url.pathname === namingPath) {
         const discovered = status === 200 ? smsEndpoint(responseBody, upstream, basePath) : undefined;
@@ -157,6 +155,8 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead) {
       response.writeHead(status, responseHeaders).end(responseBody);
     } catch {
       response.writeHead(502).end();
+    } finally {
+      if (observation) observation.status = response.statusCode;
     }
   });
   server.listen(0, "127.0.0.1");

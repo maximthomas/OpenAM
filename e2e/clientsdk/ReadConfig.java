@@ -29,6 +29,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Set;
+import javax.naming.ldap.LdapName;
+import javax.naming.ldap.Rdn;
 import javax.security.auth.callback.Callback;
 import javax.security.auth.callback.NameCallback;
 import javax.security.auth.callback.PasswordCallback;
@@ -129,10 +131,13 @@ public class ReadConfig {
                 throw new IllegalStateException("Restored session is invalid");
             }
             stage = "principal";
-            String expectedPrincipal = issued.getPrincipal().getName();
-            if (expectedPrincipal == null || expectedPrincipal.isEmpty()
-                    || !expectedPrincipal.equals(restored.getPrincipal().getName())) {
-                throw new IllegalStateException("Restored principal did not match the login principal");
+            // Both tokens can share a cached session. Use the root realm administrator's expected DN.
+            LdapName expectedPrincipal = new LdapName("ou=user," + args[4]);
+            expectedPrincipal.add(new Rdn("id", args[0]));
+            String principal = restored.getPrincipal().getName();
+            if (!expectedPrincipal.equals(new LdapName(principal))
+                    || !principal.equals(issued.getPrincipal().getName())) {
+                throw new IllegalStateException("Restored principal did not match the fixture administrator");
             }
             send("restored");
 

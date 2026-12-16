@@ -32,6 +32,8 @@ const execFileAsync = promisify(execFile);
 const realms = "/json/global-config/realms";
 const rootSuffix = process.env.OPENAM_ROOT_SUFFIX;
 const warRevision = process.env.GITHUB_SHA ?? process.env.OPENAM_WAR_REVISION;
+const testRevision = process.env.GITHUB_SHA ?? process.env.OPENAM_TEST_REVISION;
+const revisionPattern = /^[a-f0-9]{40}$/;
 
 let artifactsDirectory;
 let artifacts;
@@ -43,8 +45,11 @@ test.beforeAll(async () => {
   if (!buildDirectory?.trim() || !rootSuffix?.trim()) {
     throw new Error("Set OPENAM_BUILD_DIR and OPENAM_ROOT_SUFFIX");
   }
-  if (!/^[a-f0-9]{40}$/.test(warRevision ?? "")) {
+  if (!revisionPattern.test(warRevision ?? "")) {
     throw new Error("Set OPENAM_WAR_REVISION for the OpenAM build under test");
+  }
+  if (!revisionPattern.test(testRevision ?? "")) {
+    throw new Error("Set OPENAM_TEST_REVISION to the full commit SHA of the tests");
   }
   artifactsDirectory = await mkdtemp(join(tmpdir(), "openam-clientsdk-artifacts-"));
   try {
@@ -142,7 +147,7 @@ async function runClient(classpath, realm, value, proxy, report) {
     const java = process.env.JAVA_HOME ? join(process.env.JAVA_HOME, "bin", "java") : "java";
     const child = spawn(java, ["-Dhttp.proxyHost=127.0.0.1", "-Dhttp.proxyPort=" + proxy.port,
       "-Dhttp.nonProxyHosts=127.0.0.1", "--source", "11", "-cp", [directory, ...classpath].join(delimiter),
-      source, ADMIN_USER, "/" + realm, value, proxy.registrationUrl], {
+      source, ADMIN_USER, "/" + realm, value, proxy.registrationUrl, rootSuffix], {
       env: { PATH: process.env.PATH, LANG: process.env.LANG },
       cwd: directory,
       stdio: ["pipe", "pipe", "ignore"],
@@ -194,7 +199,7 @@ async function runScenario(artifacts, rejectRead, info) {
     sdk: artifacts.current,
     warSha256: artifacts.warSha256,
     warRevision,
-    testRevision: process.env.GITHUB_SHA ?? process.env.OPENAM_TEST_REVISION,
+    testRevision,
     topology: process.env.OPENAM_TEST_TOPOLOGY ?? "embedded OpenDJ",
     location: process.env.GITHUB_ACTIONS === "true" ? "GitHub Actions" : "local",
     restored: false, validBeforeRead: false, read: false, logout: false, invalidAfterLogout: false,

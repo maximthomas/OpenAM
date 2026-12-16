@@ -62,6 +62,10 @@ def prepare(build, output):
     kit = one(build.glob("openam-distribution/openam-distribution-kit/target/OpenAM-*.zip"),
               "Distribution ZIP")
 
+    if kit.stem != war.stem:
+        raise ValueError("Distribution ZIP: version does not match the server WAR")
+    version = war.stem[len("OpenAM-"):]
+
     with war.open("rb") as packaged_war:
         war_digest = sha256(packaged_war)
     with zipfile.ZipFile(kit) as distribution:
@@ -74,6 +78,8 @@ def prepare(build, output):
                    if Path(member.filename).parent == Path("openam")
                    and Path(member.filename).match("ClientSDK-*.jar")), "Current SDK in distribution ZIP")
 
+        if sdk.filename != f"openam/ClientSDK-{version}.jar":
+            raise ValueError("Current SDK: filename version does not match the server WAR")
         with distribution.open(sdk) as source:
             expected_current_sha256 = sha256(source)
 
@@ -82,7 +88,10 @@ def prepare(build, output):
         with distribution.open(sdk) as source, current_jar.open("wb") as target:
             shutil.copyfileobj(source, target)
 
-    return {"current": verify(current_jar, expected_current_sha256), "warSha256": war_digest,
+    current = verify(current_jar, expected_current_sha256)
+    if current["version"] != version:
+        raise ValueError("Current SDK: manifest version does not match the server WAR")
+    return {"current": current, "warSha256": war_digest,
             "currentJar": str(current_jar.resolve())}
 
 

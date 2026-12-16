@@ -13,7 +13,7 @@ export OPENAM_WAR_REVISION=895547258debc5e09851d7f7d555e7bf7c6256f3
 export OPENAM_TEST_REVISION=$(git rev-parse HEAD)
 ```
 
-For a different build, set `OPENAM_WAR_REVISION` to its source revision. In CI, `Download artifacts` extracts `ubuntu-latest-11` into `$GITHUB_WORKSPACE`. After the image build, the workflow checks out the tests and SOAP fixtures into `playwright-src/` and runs Playwright from `playwright-src/e2e`. The SDK suite reads the original WAR and distribution ZIP from `$GITHUB_WORKSPACE` through `OPENAM_BUILD_DIR` and reports `GITHUB_SHA` for both revisions.
+Local runs require both revisions as full 40-character lowercase commit SHAs. For a different build, set `OPENAM_WAR_REVISION` to its source revision. In CI, `Download artifacts` extracts `ubuntu-latest-11` into `$GITHUB_WORKSPACE`. After the image build, the workflow checks out the tests and SOAP fixtures into `playwright-src/` and runs Playwright from `playwright-src/e2e`. The SDK suite reads the original WAR and distribution ZIP from `$GITHUB_WORKSPACE` through `OPENAM_BUILD_DIR` and reports `GITHUB_SHA` for both revisions.
 
 ## Start a single OpenAM container
 
@@ -74,7 +74,7 @@ CONFIG
 
 Run from `e2e/` with Bash, Maven, Python 3, jq and JDK 11 available. Set `JAVA_HOME` to JDK 11 or put its `java` on `PATH`. Install `@playwright/test` if the checkout has no npm dependencies.
 
-Before either case starts, Playwright runs `prepare-artifacts.sh` in both local runs and CI. The script checks the standalone WAR against the distribution ZIP, extracts and verifies `openam/ClientSDK-<version>.jar`, and obtains the Jakarta Servlet API JAR with Maven. Playwright shares the prepared paths and checksums across the two cases in the same worker and removes the temporary artifacts when the worker finishes.
+Before either case starts, Playwright runs `prepare-artifacts.sh` in both local runs and CI. The script checks the standalone WAR against the distribution ZIP and extracts `openam/ClientSDK-<version>.jar`. The WAR, ZIP and JAR filenames and the SDK manifest must agree on the version. The script also obtains the Jakarta Servlet API JAR with Maven. Playwright shares the prepared paths and checksums across the two cases in the same worker and removes the temporary artifacts when the worker finishes.
 
 ```sh
 cd e2e

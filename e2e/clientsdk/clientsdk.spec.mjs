@@ -353,8 +353,14 @@ async function runScenario(artifacts, info, { rejectRead = false, lifecycle = fa
       if (identity && realmCreated) {
         try {
           report.fallbackUserRemoved = await cleanupUser(adminToken, realm, identity);
-          report.userAbsent = true;
+          // A 404 can precede a late commit if the proxy lost the response or a gateway timed out.
+          const unconfirmedCreate = report.directory?.some(call =>
+            call.operation === "create_idrepo" && [502, 504].includes(call.status));
+          report.userAbsent = report.fallbackUserRemoved || !unconfirmedCreate;
         } catch {
+          report.userAbsent = false;
+        }
+        if (!report.userAbsent) {
           canRemoveRealm = false;
           errors.push("Fixture user cleanup could not be verified. Retained realm /" + realm);
         }

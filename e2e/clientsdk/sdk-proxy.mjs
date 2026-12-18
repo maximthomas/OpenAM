@@ -119,7 +119,14 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead, identity) {
   let adminValidated = false;
   let advertisedEndpoint;
 
-  const server = createServer(async (request, response) => {
+  const pending = new Set();
+  const server = createServer((request, response) => {
+    const task = handleRequest(request, response);
+    pending.add(task);
+    task.finally(() => pending.delete(task));
+  });
+
+  async function handleRequest(request, response) {
     let observation;
     try {
       if (request.method === "POST" && request.url.startsWith(registrationPath)) {
@@ -201,7 +208,7 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead, identity) {
     } finally {
       if (observation) observation.status = response.statusCode;
     }
-  });
+  }
   server.listen(0, "127.0.0.1");
   try {
     await once(server, "listening");
@@ -225,12 +232,14 @@ export async function startSdkProxy(baseUrl, targetDn, rejectRead, identity) {
       adminValidated = true;
     },
     async close() {
-      session = undefined;
-      userSessions.clear();
-      bootstrapSessions.clear();
       const closed = new Promise((resolve) => server.close(resolve));
       server.closeAllConnections();
       await closed;
+      // The JVM can disconnect while OpenAM is still processing create_idrepo.
+      await Promise.all(pending);
+      session = undefined;
+      userSessions.clear();
+      bootstrapSessions.clear();
     },
   };
 }

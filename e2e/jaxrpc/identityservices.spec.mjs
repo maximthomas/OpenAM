@@ -26,6 +26,7 @@ const root = OPENAM_BASE + "/json/realms/root";
 const users = root + "/users";
 const userVersion = "resource=3.0,protocol=2.1";
 const execFileAsync = promisify(execFile);
+let ssoCookie;
 
 async function readJson(response, label) {
   return response.json().catch(() => { throw new Error(`Invalid ${label} response`); });
@@ -37,7 +38,7 @@ async function rest(label, url, { method = "POST", token, version, headers, data
     headers: {
       "Content-Type": "application/json",
       "Accept-API-Version": version ?? "resource=2.0,protocol=1.0",
-      ...(token && { iPlanetDirectoryPro: token }),
+      ...(token && { [ssoCookie]: token }),
       ...headers,
     },
     body: data && JSON.stringify(data),
@@ -106,9 +107,10 @@ test.use({ trace: "off", screenshot: "off", video: "off" });
 
 async function template(name, values) {
   let xml = await readFile(new URL(`./identityservices/${name}.xml`, import.meta.url), "utf8");
-  if (values.lbCookie === "") xml = xml.replace("<return>{{lbCookie}}</return>", "");
+  if (values.lbCookie === "<absent>") xml = xml.replace("<return>{{lbCookie}}</return>", "");
   return xml.replace(/{{(\w+)}}/g, (_, key) => {
     const value = values[key];
+    if (key === "lbCookie" && value === "") return "";
     if (!value) throw new Error(`Missing ${key} for ${name}`);
     return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;");
   });
@@ -177,12 +179,17 @@ async function checkSoap(page, operation, values, fault) {
   expect(mismatch, `IdentityServices ${label} response mismatch`).toBeNull();
 }
 
-test("IdentityServices returns the configured SSO and forwarding cookie names", async ({ request, page }) => {
+test.beforeAll(async ({ request }) => {
   const info = await request.get(OPENAM_BASE + "/json/serverinfo/*", {
     headers: { "Accept-API-Version": "protocol=1.0,resource=1.0" },
   });
   expect(info.status()).toBe(200);
-  const { cookieName: ssoCookie } = await info.json();
+  ssoCookie = (await info.json()).cookieName;
+  expect(ssoCookie).toEqual(expect.any(String));
+  expect(ssoCookie).not.toBe("");
+});
+
+test("IdentityServices returns the configured SSO and forwarding cookie names", async ({ page }) => {
   const lbCookie = process.env.OPENAM_LB_COOKIE_NAME ?? "amlbcookie";
   await checkSoap(page, "getCookieNameForToken", { ssoCookie });
   await checkSoap(page, "getCookieNamesToForward", { ssoCookie, lbCookie });

@@ -47,10 +47,12 @@ The tests compare XML names by namespace and local name. Session IDs and
 fixture values replace placeholders in memory. Traces, screenshots and video
 are disabled for these exchanges because `attributesResponse` echoes the token.
 
-The SSO cookie name comes from `/json/serverinfo/*`. Set
-`OPENAM_LB_COOKIE_NAME` to match `com.iplanet.am.lbcookie.name` if it differs
-from the default `amlbcookie`. Set it to an empty string when the server has
-no load balancer cookie configured.
+The SOAP checks and authenticated REST calls use the SSO cookie name from
+`/json/serverinfo/*`. Set `OPENAM_LB_COOKIE_NAME` to match
+`com.iplanet.am.lbcookie.name` if it differs from the default `amlbcookie`.
+Use `OPENAM_LB_COOKIE_NAME=''` for an explicitly empty property, which produces
+an empty second `<return>`. Use `OPENAM_LB_COOKIE_NAME='<absent>'` when the
+property is absent and only the SSO cookie is returned.
 
 ## File logging
 

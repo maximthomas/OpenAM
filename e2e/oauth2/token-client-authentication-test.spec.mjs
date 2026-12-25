@@ -204,3 +204,23 @@ for (const method of AUTH_METHODS) {
     });
   });
 }
+
+test("rejects a client assertion with different iss and sub at access_token", async ({ ignoreHTTPSErrors }) => {
+  await withClient(ignoreHTTPSErrors, {
+    tokenEndpointAuthMethod: "private_key_jwt",
+    allowedScopes: [SCOPE, "openid"],
+    clientAssertionAlgorithm: "RS256",
+  }, async (fixture) => {
+    const audience = fixture.oauthUrl + "/access_token";
+    const issued = await fixture.requestToken("client_credentials", {
+      authentication: { form: fixture.clientAssertionForm(audience) },
+    });
+    expectIssued(issued, "Matching issuer and subject");
+
+    const form = fixture.clientAssertionForm(audience, { issuer: fixture.id + "-issuer" });
+    const rejected = await fixture.requestToken("client_credentials", { authentication: { form } });
+    expectRejected(rejected, 400, "JWT 'iss' and 'sub' claims must be equal to the client_id",
+      "Mismatched issuer and subject");
+    await expectActive(fixture, issued.accessToken, "access_token", "Control token after identity rejection");
+  });
+});
